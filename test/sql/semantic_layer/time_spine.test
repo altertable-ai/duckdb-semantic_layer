@@ -122,6 +122,44 @@ FR	39
 US	7
 NULL	1
 
+# costs have no account: sharing metric_time with invoices does not relate them
+statement error
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS account.country METRICS costs.cost);
+----
+The dimension entity 'account' must be related to
+
+# a real bridge still works when both sides declare TIME, and each invoice keeps its own month, not its subscription's
+statement ok
+CREATE TABLE plans (plan_id INTEGER, plan_name VARCHAR);
+INSERT INTO plans VALUES (1, 'pro'), (2, 'team');
+CREATE TABLE subscriptions (subscription_id INTEGER, account_id INTEGER, plan_id INTEGER, started_at DATE);
+INSERT INTO subscriptions VALUES (1, 1, 1, '2025-06-01'), (2, 1, 2, '2025-07-01'), (3, 2, 1, '2025-08-01');
+
+statement ok
+CREATE SEMANTIC VIEW billing
+  TABLES (
+    account AS accounts PRIMARY KEY (account_id),
+    invoices PRIMARY KEY (invoice_id) TIME (invoiced_at),
+    subscriptions PRIMARY KEY (subscription_id) TIME (started_at),
+    plans PRIMARY KEY (plan_id)
+  )
+  RELATIONSHIPS (
+    invoices (account_id) REFERENCES account,
+    subscriptions (account_id) REFERENCES account,
+    subscriptions (plan_id) REFERENCES plans
+  )
+  DIMENSIONS (plans.plan_name AS plan_name)
+  METRICS (invoices.revenue AS SUM(amount));
+
+query III
+SELECT month, plan_name, revenue
+FROM SEMANTIC_VIEW(billing DIMENSIONS metric_time.month, plans.plan_name METRICS invoices.revenue)
+WHERE month = DATE '2026-01-01'
+ORDER BY plan_name;
+----
+2026-01-01	pro	22
+2026-01-01	team	15
+
 # lines inherit the invoice time, and joining them does not multiply revenue (invoice 1 has three lines)
 query III
 SELECT month, revenue, qty
