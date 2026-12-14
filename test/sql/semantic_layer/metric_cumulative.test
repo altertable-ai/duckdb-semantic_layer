@@ -685,3 +685,58 @@ CREATE SEMANTIC VIEW bad TABLES (dates PRIMARY KEY (day), events PRIMARY KEY (ev
   DIMENSIONS (dates.day AS day) METRICS (events.x CUMULATIVE (dates.day AVERAGE) AS SQRT(SUM(amount)));
 ----
 AVERAGE requires a metric computed from a single aggregate
+
+# a WHERE on the anchors bounds the rows read to their windows: one row group per period (2020, 2025-09, 2026-03)
+statement ok
+ATTACH '{TEST_DIR}/cumulative_bounds.duckdb' AS bounds (ROW_GROUP_SIZE 2048);
+
+statement ok
+USE bounds;
+
+statement ok
+CREATE TABLE visits AS SELECT i AS visit_id,
+  CASE i // 2048 WHEN 0 THEN DATE '2020-01-15' WHEN 1 THEN DATE '2025-09-15' ELSE DATE '2026-03-01' + CAST(i % 2 AS INTEGER) END AS visited_on
+FROM range(6144) AS t(i);
+
+statement ok
+CREATE SEMANTIC VIEW traffic TABLES (visits PRIMARY KEY (visit_id) TIME (visited_on))
+  DIMENSIONS (visits.visited_on AS visited_on)
+  METRICS (visits.visits_ltm CUMULATIVE (visits.visited_on OVER INTERVAL 12 MONTH) AS COUNT(*),
+           visits.visits_ytd CUMULATIVE (visits.visited_on TO YEAR) AS COUNT(*),
+           visits.daily_ltm CUMULATIVE (metric_time.day OVER INTERVAL 12 MONTH) AS COUNT(*));
+
+# the last 12 months of the earliest anchor (2025-03-01 ..) skip the 2020 row group
+query II
+EXPLAIN ANALYZE SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ltm
+  WHERE visits.visited_on >= DATE '2026-03-01');
+----
+analyzed_plan	<!REGEX>:.*Row Groups Scanned: 3 / 3.*
+
+query II
+SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ltm
+  WHERE visits.visited_on >= DATE '2026-03-01') ORDER BY visited_on;
+----
+2026-03-01	3072
+2026-03-02	4096
+
+# the year of the earliest anchor (2026-01-01 ..) skips the 2020 and 2025 row groups
+query II
+EXPLAIN ANALYZE SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ytd
+  WHERE visits.visited_on >= DATE '2026-03-01');
+----
+analyzed_plan	<!REGEX>:.*Row Groups Scanned: [23] / 3.*
+
+query II
+SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ytd
+  WHERE visits.visited_on >= DATE '2026-03-01') ORDER BY visited_on;
+----
+2026-03-01	1024
+2026-03-02	2048
+
+# the time spine's anchors are read from the rows, which are not bounded
+query II
+SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS metric_time.day METRICS visits.daily_ltm
+  WHERE metric_time.day >= DATE '2026-03-01') ORDER BY day;
+----
+2026-03-01	3072
+2026-03-02	4096
