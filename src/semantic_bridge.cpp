@@ -43,10 +43,10 @@ bool SemanticBridgeResolver::TryCandidate(idx_t home, idx_t bridge, const set<id
 			return false;
 		}
 	}
-	// the anchor: the finest table both sides reach
+	// the anchor: the finest table both sides reach; not the time spine, since a shared date relates no rows
 	set<idx_t> common;
 	for (idx_t t = 0; t < model.tables.size(); t++) {
-		if (model.Reaches(bridge, t) && model.Reaches(home, t)) {
+		if (model.Reaches(bridge, t) && model.Reaches(home, t) && !model.IsTimeSpine(t)) {
 			common.insert(t);
 		}
 	}
