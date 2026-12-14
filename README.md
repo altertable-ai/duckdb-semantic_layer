@@ -468,7 +468,8 @@ RELATIONSHIPS (book_authors (author_id) REFERENCES authors, book_authors (book_i
 `books.total_pages` can then be grouped or filtered by `authors.country`. Each book counts **once per group**: a book
 with two French authors counts once for `FR`. Totals without bridged dimensions are unchanged. Any table with
 relationships to both sides acts as a bridge, fact tables included: `customers.customer_count` by
-`products.category` through `sales` counts the customers who bought in each category. A dimension stored on the
+`products.category` through `sales` counts the customers who bought in each category. `metric_time` never
+bridges: a shared date relates no rows. A dimension stored on the
 bridge itself is still rejected. Prefer a bridge over finer tables that reference it. `USING (<relationship>)` on
 the metric selects a bridge explicitly; unrelated or equal-grain alternatives remain ambiguous.
 
