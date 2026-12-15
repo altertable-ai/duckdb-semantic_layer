@@ -146,10 +146,6 @@ struct HistogramMergeOperation {
 		delete state.histogram;
 	}
 
-	static bool IgnoreNull() {
-		return true;
-	}
-
 	template <class STATE, class OP>
 	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
 		if (!source.histogram) {
@@ -265,6 +261,7 @@ ScalarFunction HistogramAddFunction() {
 	                        LogicalType::ANY, HistogramAddExecute);
 	function.SetResolveTypesCallback(HistogramAddResolveTypes);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
 	return function;
 }
 

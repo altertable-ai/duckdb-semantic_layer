@@ -125,3 +125,42 @@ statement error
 SELECT __sv_histogram_add(CAST(MAP {1: 1} AS MAP(INT, UBIGINT)), 5);
 ----
 expects a MAP
+
+# overflow of a count
+statement error
+SELECT __sv_histogram_add(CAST(MAP {1: 18446744073709551615} AS MAP(INT, UBIGINT)), CAST(MAP {1: 1} AS MAP(INT, UBIGINT)));
+----
+overflows UBIGINT
+
+statement error
+SELECT __sv_histogram_merge(h) FROM (VALUES (CAST(MAP {1: 18446744073709551615} AS MAP(INT, UBIGINT))), (CAST(MAP {1: 1} AS MAP(INT, UBIGINT)))) t(h);
+----
+overflows UBIGINT
+
+# FILTER
+query I
+SELECT __sv_histogram_merge(h) FILTER (WHERE g > 1) FROM (VALUES
+    (1, CAST(MAP {1: 1} AS MAP(INT, UBIGINT))),
+    (2, CAST(MAP {1: 2, 5: 1} AS MAP(INT, UBIGINT))),
+    (3, CAST(MAP {5: 1} AS MAP(INT, UBIGINT)))) t(g, h);
+----
+{1=2, 5=2}
+
+query I
+SELECT __sv_histogram_merge(h) FILTER (WHERE g > 5) FROM (VALUES (1, CAST(MAP {1: 1} AS MAP(INT, UBIGINT)))) t(g, h);
+----
+NULL
+
+# LIST keys
+query I
+SELECT __sv_histogram_merge(h) FROM (
+    SELECT histogram(l) AS h FROM (VALUES ([2, 1]), ([1]), ([2, 1])) t(l)
+    UNION ALL SELECT histogram(l) FROM (VALUES ([1]), ([])) t(l));
+----
+{[]=1, [1]=2, [2, 1]=2}
+
+# maps of different types
+statement error
+SELECT __sv_histogram_add(CAST(MAP {1: 1} AS MAP(INT, UBIGINT)), CAST(MAP {'a': 1} AS MAP(VARCHAR, UBIGINT)));
+----
+same type
