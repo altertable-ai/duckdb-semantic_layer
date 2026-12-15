@@ -1,0 +1,127 @@
+# name: test/sql/semantic_layer/materializations_histograms.test
+# description: __sv_histogram_merge / __sv_histogram_add key-wise sum MAP(K, UBIGINT) histograms
+# group: [semantic_layer]
+
+require semantic_layer
+
+query I
+SELECT __sv_histogram_merge(h) FROM (SELECT histogram(x) AS h FROM (VALUES (1, 'a'), (1, 'a'), (3, 'a'), (1, 'b'), (2, 'b'), (NULL, 'c')) t(x, g) GROUP BY g);
+----
+{1=3, 2=1, 3=1}
+
+query I
+SELECT __sv_histogram_merge(h) FROM (SELECT histogram(x) AS h FROM (VALUES ('z'), ('a')) t(x) UNION ALL SELECT NULL);
+----
+{a=1, z=1}
+
+query I
+SELECT __sv_histogram_merge(h) FROM (SELECT CAST(NULL AS MAP(INT, UBIGINT)) AS h) WHERE h IS NOT NULL;
+----
+NULL
+
+query I
+SELECT __sv_histogram_merge(h) FROM (SELECT CAST(NULL AS MAP(INT, UBIGINT)) AS h);
+----
+NULL
+
+query I
+SELECT __sv_histogram_merge(h) FROM (SELECT CAST(MAP {} AS MAP(INT, UBIGINT)) AS h);
+----
+{}
+
+query I
+SELECT __sv_histogram_add(histogram(x), CAST(MAP {2: 5, 7: 1} AS MAP(INT, UBIGINT))) FROM (VALUES (1), (2)) t(x);
+----
+{1=1, 2=6, 7=1}
+
+query I
+SELECT __sv_histogram_add(NULL, CAST(MAP {2: 5} AS MAP(INT, UBIGINT)));
+----
+{2=5}
+
+query I
+SELECT __sv_histogram_add(CAST(MAP {2: 5} AS MAP(INT, UBIGINT)), NULL);
+----
+{2=5}
+
+query I
+SELECT __sv_histogram_add(CAST(NULL AS MAP(INT, UBIGINT)), CAST(NULL AS MAP(INT, UBIGINT)));
+----
+NULL
+
+# per-row add over a table, with NULL operands on either side
+query II
+SELECT i, __sv_histogram_add(a, b) FROM (VALUES
+    (1, CAST(MAP {1: 1} AS MAP(INT, UBIGINT)), CAST(MAP {1: 2, 3: 1} AS MAP(INT, UBIGINT))),
+    (2, NULL, CAST(MAP {4: 1} AS MAP(INT, UBIGINT))),
+    (3, CAST(MAP {5: 7} AS MAP(INT, UBIGINT)), NULL),
+    (4, NULL, NULL)) t(i, a, b) ORDER BY i;
+----
+1	{1=3, 3=1}
+2	{4=1}
+3	{5=7}
+4	NULL
+
+# nested key types
+query I
+SELECT __sv_histogram_merge(h) FROM (
+    SELECT histogram({'a': x, 'b': 'k' || x}) AS h FROM (VALUES (2), (1)) t(x)
+    UNION ALL SELECT histogram({'a': x, 'b': 'k' || x}) FROM (VALUES (2), (3)) t(x));
+----
+{{'a': 1, 'b': k1}=1, {'a': 2, 'b': k2}=2, {'a': 3, 'b': k3}=1}
+
+query I
+SELECT __sv_histogram_merge(h) FROM (
+    SELECT histogram(d) AS h FROM (VALUES (DATE '2024-02-01'), (DATE '2024-01-01')) t(d)
+    UNION ALL SELECT histogram(d) FROM (VALUES (DATE '2024-02-01')) t(d));
+----
+{2024-01-01=1, 2024-02-01=2}
+
+query I
+SELECT __sv_histogram_add(histogram(d), histogram(d)) FROM (VALUES (DATE '2024-02-01'), (DATE '2024-01-01')) t(d);
+----
+{2024-01-01=2, 2024-02-01=2}
+
+# merging many maps equals the histogram of the union of their rows
+query I
+SELECT (SELECT __sv_histogram_merge(h) FROM (SELECT histogram(x) AS h FROM (SELECT i, (i * 7 + j) % 1000 AS x FROM range(10000) r(i), range(100) s(j)) GROUP BY i))
+     = (SELECT histogram(x) FROM (SELECT (i * 7 + j) % 1000 AS x FROM range(10000) r(i), range(100) s(j)));
+----
+true
+
+query I
+SELECT (SELECT __sv_histogram_merge(h) FROM (SELECT histogram(x) AS h FROM (SELECT i % 50 AS g, (i * 7 + j) % 1000 AS x FROM range(10000) r(i), range(100) s(j)) GROUP BY g))
+     = (SELECT histogram(x) FROM (SELECT (i * 7 + j) % 1000 AS x FROM range(10000) r(i), range(100) s(j)));
+----
+true
+
+# grouped merge
+query II
+SELECT g, __sv_histogram_merge(h) FROM (VALUES
+    (1, CAST(MAP {1: 1} AS MAP(INT, UBIGINT))),
+    (1, CAST(MAP {1: 1, 2: 1} AS MAP(INT, UBIGINT))),
+    (2, CAST(MAP {9: 4} AS MAP(INT, UBIGINT)))) t(g, h) GROUP BY g ORDER BY g;
+----
+1	{1=2, 2=1}
+2	{9=4}
+
+# binder errors
+statement error
+SELECT __sv_histogram_merge(MAP {1: 'x'});
+----
+expects a MAP
+
+statement error
+SELECT __sv_histogram_merge(1);
+----
+expects a MAP
+
+statement error
+SELECT __sv_histogram_add(MAP {1: 'x'}, MAP {1: 'x'});
+----
+expects a MAP
+
+statement error
+SELECT __sv_histogram_add(CAST(MAP {1: 1} AS MAP(INT, UBIGINT)), 5);
+----
+expects a MAP
