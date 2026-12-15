@@ -615,9 +615,10 @@ private:
 		}
 	}
 
-	//! The dimension of a metric's OFFSET / CUMULATIVE clause: a dimension defined as a column (returned)
-	SemanticRef ResolveColumnDimension(const vector<string> &name_parts, idx_t m, const string &what,
-	                                   idx_t &dimension) {
+	//! The dimension of a metric's OFFSET / CUMULATIVE clause: a dimension defined as a column (returned), or, when
+	//! `allow_grain`, a time spine grain (whose returned ref is not a COLUMN)
+	SemanticRef ResolveColumnDimension(const vector<string> &name_parts, idx_t m, const string &what, idx_t &dimension,
+	                                   bool allow_grain = false) {
 		auto name = StringUtil::Join(name_parts, ".");
 		SemanticResolveContext resolve_context;
 		resolve_context.owner_table = model->members[m].table;
@@ -631,7 +632,7 @@ private:
 			Fail("%s: \"%s\" is not a dimension", what, name);
 		}
 		auto column = SemanticMarkers::Classify(*model->members[ref.index].resolved);
-		if (!column.Is(SemanticRefKind::COLUMN)) {
+		if (!column.Is(SemanticRefKind::COLUMN) && !(allow_grain && SemanticIsTimeSpineGrain(*model, ref.index))) {
 			Fail("%s: dimension \"%s\" must be defined as a column of its logical table", what, name);
 		}
 		dimension = ref.index;
@@ -674,7 +675,7 @@ private:
 			}
 			auto what = What(m) + " CUMULATIVE";
 			idx_t dimension;
-			ResolveColumnDimension(parsed.cumulative_dimension, m, what, dimension);
+			ResolveColumnDimension(parsed.cumulative_dimension, m, what, dimension, true);
 			auto cumulative =
 			    SemanticMakeCumulative(analyzer, dimension, parsed.cumulative_window.get(), parsed.cumulative_part,
 			                           parsed.cumulative_period, ErrorPrefix() + what);

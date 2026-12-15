@@ -5,14 +5,16 @@
 //
 // Metric CUMULATIVEs in queries. A cumulative block aggregates, for every anchor date t, the rows whose stored date
 // lies in t's window; the query's dimensions and WHERE read t instead of the stored date:
-//   1. rows: the stored date __sv_c, leaves __sv_i<n> (everything else the dimensions / WHERE read), the aggregate
-//      arguments __sv_x<n>, filtered by the WHERE conjuncts that do not read the date, from the start of the window
-//      of the earliest anchor the WHERE keeps (but over the time spine, whose anchors are read from the rows)
-//   2. pre-aggregated by date and leaves when every aggregate allows it, with the latest date __sv_cmax (anchors
-//      never come after it)
+//   1. rows: the stored date __sv_c (truncated to a time spine grain), leaves __sv_i<n> (everything else the
+//      dimensions / WHERE read), the aggregate arguments __sv_x<n>, filtered by the WHERE conjuncts that do not read
+//      the date, from the start of the window of the earliest anchor the WHERE keeps (but over the time spine, whose
+//      anchors are read from the rows)
+//   2. pre-aggregated by date and leaves when every aggregate allows it, with the latest date __sv_cmax that anchors
+//      never come after (but over the time spine, whose anchors stop on their own)
 //   3. joined to the anchors __sv_t whose window holds __sv_c. Anchors are the distinct dates of the cumulative
-//      column's table, or, for the built-in time spine, every day from the rows' minimum date to their maximum
-//      (the dated rows are materialized, so the fact table is scanned once)
+//      column's table, or, for the built-in time spine, every day (period start, for a grain) from the rows' minimum
+//      date to the end of the maximum's periods that the query groups by (the dated rows are materialized, so the
+//      fact table is scanned once)
 //   4. aggregated per dimension tuple and anchor (the dimensions read __sv_t)
 //   5. one row per dimension tuple: the value at its last / first anchor, or the average over its anchors
 //

@@ -37,6 +37,15 @@ SemanticTable SemanticTimeSpineTable() {
 	return spine;
 }
 
+static const char *const SPINE_GRAINS[] = {"week", "month", "quarter", "year"};
+
+bool SemanticIsTimeSpineGrain(const SemanticModel &model, idx_t member) {
+	auto &spine_member = model.members[member];
+	return model.IsTimeSpine(spine_member.table) &&
+	       std::any_of(std::begin(SPINE_GRAINS), std::end(SPINE_GRAINS),
+	                   [&](const char *grain) { return spine_member.Name() == grain; });
+}
+
 vector<unique_ptr<ParsedSemanticMember>> SemanticTimeSpineDimensions() {
 	vector<unique_ptr<ParsedSemanticMember>> result;
 	for (auto grain : {SEMANTIC_TIME_SPINE_COLUMN, "week", "month", "quarter", "year"}) {

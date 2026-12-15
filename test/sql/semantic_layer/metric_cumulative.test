@@ -686,6 +686,77 @@ CREATE SEMANTIC VIEW bad TABLES (dates PRIMARY KEY (day), events PRIMARY KEY (ev
 ----
 AVERAGE requires a metric computed from a single aggregate
 
+# MetricFlow's cumulative metrics over a month-grain time column. Revenue of month n (1 to 30, from 2023-01) is n * 1001.
+statement ok
+CREATE TABLE mf_months AS SELECT (DATE '2023-01-01' + to_months(CAST(m AS INTEGER)))::DATE AS ordered_at, (m + 1) * 1001 AS amount FROM range(30) t(m);
+
+statement ok
+CREATE SEMANTIC VIEW mf_monthly TABLES (mf_months PRIMARY KEY (ordered_at) TIME (ordered_at))
+  METRICS (
+    mf_months.avg_12m CUMULATIVE (metric_time.month OVER INTERVAL 12 MONTHS AVERAGE) AS SUM(amount),
+    mf_months.last_12m CUMULATIVE (metric_time.month OVER INTERVAL 12 MONTHS) AS SUM(amount)
+  );
+
+# averaged over the quarter's months (2023Q1: 1001, 3003, 6006), not over its days
+query II
+SELECT quarter, round(avg_12m, 6) FROM SEMANTIC_VIEW(mf_monthly DIMENSIONS metric_time.quarter METRICS mf_months.avg_12m)
+WHERE quarter = DATE '2023-01-01';
+----
+2023-01-01	3336.666667
+
+# the year of the latest row runs to December
+query III
+SELECT year, last_12m, round(avg_12m, 6) FROM SEMANTIC_VIEW(mf_monthly DIMENSIONS metric_time.year
+  METRICS mf_months.last_12m, mf_months.avg_12m) WHERE year = DATE '2025-01-01';
+----
+2025-01-01	165165	243076.166667
+
+# dates inside the month count for it: February's value holds 2023-02-15 and 2023-02-28 (1001 + 2002 + 3003)
+statement ok
+CREATE TABLE mf_mixed AS SELECT * FROM (VALUES (DATE '2023-01-15', 1001), (DATE '2023-02-15', 2002), (DATE '2023-02-28', 3003), (DATE '2023-03-15', 4004)) t(ordered_at, amount);
+
+statement ok
+CREATE SEMANTIC VIEW mf_mixed_view TABLES (mf_mixed PRIMARY KEY (ordered_at) TIME (ordered_at))
+  METRICS (mf_mixed.first_12m CUMULATIVE (metric_time.month OVER INTERVAL 12 MONTHS FIRST) AS SUM(amount));
+
+query II
+SELECT * FROM SEMANTIC_VIEW(mf_mixed_view DIMENSIONS metric_time.month METRICS mf_mixed.first_12m) ORDER BY month;
+----
+2023-01-01	1001
+2023-02-01	6006
+2023-03-01	10010
+
+# day n (1 to 547, from 2024-01-01, last 2025-06-30) has revenue n * 1001. The year's last 3-month window that holds a
+# row is 2025-09-29's, which holds only that day.
+statement ok
+CREATE TABLE mf_days AS SELECT DATE '2024-01-01' + CAST(d AS INTEGER) AS ordered_at, (d + 1) * 1001 AS amount FROM range(547) t(d);
+
+statement ok
+CREATE SEMANTIC VIEW mf_daily TABLES (mf_days PRIMARY KEY (ordered_at) TIME (ordered_at))
+  DIMENSIONS (mf_days.channel AS 'web')
+  METRICS (
+    mf_days.last_3m CUMULATIVE (metric_time.day OVER INTERVAL 3 MONTHS) AS SUM(amount),
+    mf_days.avg_total CUMULATIVE (metric_time.day AVERAGE) AS SUM(amount)
+  );
+
+query III
+SELECT year, last_3m, round(avg_total, 3) FROM SEMANTIC_VIEW(mf_daily DIMENSIONS metric_time.year
+  METRICS mf_days.last_3m, mf_days.avg_total) WHERE year = DATE '2025-01-01';
+----
+2025-01-01	547547	128256374.822
+
+# groups after the latest row are not made up
+query I
+SELECT count(*) FROM SEMANTIC_VIEW(mf_daily DIMENSIONS metric_time.month METRICS mf_days.last_3m) WHERE month > DATE '2025-06-30';
+----
+0
+
+# a dimension that reads no date keeps the latest row's window (days 456 to 547)
+query II
+SELECT * FROM SEMANTIC_VIEW(mf_daily DIMENSIONS mf_days.channel METRICS mf_days.last_3m);
+----
+web	46184138
+
 # a WHERE on the anchors bounds the rows read to their windows: one row group per period (2020, 2026-01, 2026-03)
 statement ok
 ATTACH '{TEST_DIR}/cumulative_bounds.duckdb' AS bounds (ROW_GROUP_SIZE 2048);

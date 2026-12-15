@@ -638,10 +638,14 @@ the last `OVER` interval (*t − interval < date ≤ t*, a positive interval), o
 do not shorten a window. As with `OFFSET`, the dimension must be defined as a column (typically `metric_time.day`),
 dimensions and `WHERE` conditions computed from it read the anchor (`WHERE metric_time.day >= '2024-01-01'` selects
 anchors whose windows still read 2023), and other columns of a date table cannot be read in the same query.
+The dimension can also be a grain of the time spine (`CUMULATIVE (metric_time.month OVER INTERVAL 12 MONTHS AVERAGE)`):
+anchors are its period starts and each row counts for its period, as MetricFlow does for a month-grain time dimension.
 
 - Anchors are the dates of the dimension's table that have rows in their window, up to the latest date of the
   metric's rows (after the query's other `WHERE` conditions). A metric `FILTER` does not remove anchors: a filtered
-  metric is 0 or NULL where its window only holds filtered-out rows.
+  metric is 0 or NULL where its window only holds filtered-out rows. Over the built-in time spine, the groups that hold
+  that latest date run to their period's end (a year's `LAST` reads its last day whose window holds rows), and no group
+  starts after it.
 - At a coarser grain (`metric_time.month`) or without a time dimension, the value is the one at each group's last anchor
   (`LAST`, the default: month-end month-to-date), its first anchor (`FIRST`), or the average over its anchors
   (`AVERAGE`, for metrics computed from a single aggregate). MetricFlow's `period_agg` defaults to `first`.
@@ -654,8 +658,9 @@ anchors whose windows still read 2023), and other columns of a date table cannot
   before the windows are joined; other aggregates (`MEDIAN`, ...) read every row once per anchor in its window.
   Anchors are the distinct values of the column: over a fine-grained column (a timestamp of a large fact table), a
   running total or to-date window joins each value to every later one, which grows quadratically. Use `metric_time.day`,
-  or another day-grain dimension, for those windows. Over the built-in time spine, anchors are every day from the
-  rows' earliest date to their latest, so a gap inside that range does not drop a running total.
+  or another day-grain dimension, for those windows. Over the built-in time spine, anchors are every day (or period
+  start, for a grain) from the rows' earliest date to their latest, so a gap inside that range does not drop a running
+  total. Periods longer than a year (a custom dimension of `metric_time`) are cut after their first year.
 
 ### Time-dependent and range relationships
 
