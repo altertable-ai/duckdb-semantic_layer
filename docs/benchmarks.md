@@ -304,11 +304,14 @@ The gains are moderate: DuckDB scans and aggregates the 10M local events in a fr
 materialization still holds 1.4M rows (the sessions are short, so each makes one or two groups). What remains in the
 materialized reads is the merge of the stored histograms (`__sv_histogram_merge`) for the visits and distinct people,
 and the scan of the stored rows of the range. The partial-bucket edges of a range are not scanned: for bounds aligned on
-a stored bucket (here, midnight UTC) their sub-selects over the events fold to an empty result at execution, so no
-event is read. Before the whole-bucket range bounds were pushed into the scan of the stored rows, these reads also scanned
-the whole materialization. The 30-row total gains nothing: it is as cheap from the events as from the stored rows. These
-are local measurements on one synthetic workload; a source slower to scan than local files, or more events per group,
-would favour the materialization more.
+a stored bucket (here, midnight UTC) their sub-selects over the events fold to an empty result when the query is planned,
+so no event is read. Before the whole-bucket range bounds were pushed into the scan of the stored rows, the range reads
+also scanned the whole materialization; that pushdown does not reach the People list's aggregating dimensions
+(`first_event_at`, `last_event_at`, `visits`): they are all-time, and each is a sub-select over the whole
+materialization, next to the scan filtered on the range. The 30-row total gains little (1.1x) because the 30-day range
+still holds about 470,000 stored rows (1.4M x 30/90) whose `events.visits` histograms are merged, which costs about as
+much as aggregating its roughly 3.3M events. These are local measurements on one synthetic workload; a source slower to
+scan than local files, or more events per group, would favour the materialization more.
 
 ```bash
 VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make

@@ -739,8 +739,8 @@ materializations and blocks computed from the sources.
 not store is still answered when `k` and `f` can be computed from the stored dimensions (including the tables joined
 back, below): the distinct values of `k` are counted over the stored groups, which is exact because `k` and `f` take
 one value in a group. No state is stored for it. For example, a materialization at the grain
-`(events.distinct_id, events.stored_identity, events.utc_hour)` answers the people per day, the identities being
-joined back through the resolved identity:
+`(events.distinct_id, events.identity_uuid, events.utc_hour)` answers the people per day, the identities being
+joined back through the resolved identity (the view of "Product analytics" below):
 
 ```sql
 -- events.people AS count(DISTINCT identities.uuid)
@@ -768,8 +768,8 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 that table, as a metric or as an ad-hoc aggregate of its `METRICS`, at a grain from which the relationship's key can be
 computed (possibly through tables joined back): the stored states are rolled up per key, instead of aggregating the
 source rows. This applies wherever the member is used: as a dimension, in `WHERE`, and as a dimension of another
-table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are only answer at the
-materialization's own grain (a `COUNT(DISTINCT ...)` of a customer without orders is 0).
+table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are (`median`, ...) only answer at the
+materialization's own grain.
 
 For example, first and last events per identity, with identity merges resolved when reading (the relationship keyed by
 a dimension above), and every source of the materialization a raw, append-only table:
@@ -824,7 +824,9 @@ The buckets lying wholly inside the range are read from the stored rows (with th
 them), and the rows of the range in the partial buckets at its edges (10:30 to 11:00 above; none at the end, which is
 aligned) are aggregated from the sources into states with the same columns, filtered on `ts` alone so that DuckLake
 prunes their files; both are rolled up together. When a bound is aligned on a stored bucket, the sub-select of its
-edge folds to an empty result at execution: no source row is read. The edges are read from the sources as they are now, so within
+edge folds to an empty result when the query is planned (the plan shows an empty result): no source row is read. Bounds
+passed as parameters (`$1`) are not evaluated when planning, so the offsets of coarser buckets (below) are checked over
+the default 1970 to 2100. The edges are read from the sources as they are now, so within
 `MAX_STALENESS` they are fresher than the stored buckets. Buckets of other zones do not answer range filters: when
 clocks go back, a local hour spans two hours of instants.
 
