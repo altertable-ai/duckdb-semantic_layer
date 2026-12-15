@@ -28,6 +28,8 @@ unique_ptr<ParsedExpression> SemanticTimeSpineDay(unique_ptr<ParsedExpression> v
 //! The metric_time logical table: one DATE column, day, its primary key. Its source is an empty query, only read
 //! when probing the types of its dimensions.
 SemanticTable SemanticTimeSpineTable();
+//! Whether `member` is metric_time's week, month, quarter or year
+bool SemanticIsTimeSpineGrain(const SemanticModel &model, idx_t member);
 //! The built-in dimensions of metric_time: day (the column), and week, month, quarter and year (date_trunc of it)
 vector<unique_ptr<ParsedSemanticMember>> SemanticTimeSpineDimensions();
 

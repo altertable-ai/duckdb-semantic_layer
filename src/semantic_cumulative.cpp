@@ -293,9 +293,9 @@ void BoundRowsByAnchors(const SemanticCumulative &cumulative, SemanticCumulative
 	parts.rows->where_clause = AndAll(std::move(where));
 }
 
-//! The time spine's anchors: every day from the dated rows' minimum to their maximum, inclusive
-//! (SELECT CAST(unnest(generate_series(lo, hi, INTERVAL 1 DAY)) AS DATE) FROM (SELECT min(c) lo, max(c) hi FROM dated))
-unique_ptr<QueryNode> SpineAnchors() {
+//! The time spine's anchors: every day (period start, for a grain) from the dated rows' minimum to their maximum
+//! (SELECT CAST(unnest(generate_series(lo, hi, step)) AS DATE) FROM (SELECT min(c) lo, max(c) hi FROM dated))
+unique_ptr<QueryNode> SpineAnchors(const SemanticCumulative &cumulative) {
 	auto bound = [](const string &aggregate, const string &alias) {
 		vector<unique_ptr<ParsedExpression>> arguments;
 		arguments.push_back(ColumnRef(CUMULATIVE_DATE_COLUMN));
@@ -310,7 +310,8 @@ unique_ptr<QueryNode> SpineAnchors() {
 	vector<unique_ptr<ParsedExpression>> series;
 	series.push_back(ColumnRef("lo"));
 	series.push_back(ColumnRef("hi"));
-	series.push_back(ConstantExpression::FromValue(Value::INTERVAL(0, 1, 0)));
+	auto grain = cumulative.spine_grain.empty() ? string("day") : cumulative.spine_grain;
+	series.push_back(ConstantExpression::FromValue(Value("1 " + grain).DefaultCastAs(LogicalType::INTERVAL)));
 	vector<unique_ptr<ParsedExpression>> unnest;
 	unnest.push_back(Call("generate_series", std::move(series)));
 	auto node = make_uniq<SelectNode>();
@@ -326,7 +327,7 @@ unique_ptr<QueryNode> SpineAnchors() {
 unique_ptr<QueryNode> Anchors(const SemanticModel &model, SemanticAliasGenerator &aliases,
                               optional_ptr<const SemanticTableSources> sources, const SemanticCumulative &cumulative) {
 	if (model.IsTimeSpine(cumulative.table)) {
-		return SpineAnchors();
+		return SpineAnchors(cumulative);
 	}
 	SemanticJoinScope scope(model, aliases, cumulative.table, {}, aliases.NestedPrefix(), sources);
 	auto node = make_uniq<SelectNode>();
@@ -366,6 +367,12 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
 	// stage 1: the rows read the date and the leaves
 	if (!spine) {
 		BoundRowsByAnchors(cumulative, parts);
+	}
+	if (!cumulative.spine_grain.empty()) {
+		vector<unique_ptr<ParsedExpression>> truncate;
+		truncate.push_back(ConstantExpression::FromValue(Value(cumulative.spine_grain)));
+		truncate.push_back(std::move(parts.date));
+		parts.date = make_uniq<CastExpression>(LogicalType::DATE, Call("date_trunc", std::move(truncate)));
 	}
 	parts.date->SetAlias(Identifier(CUMULATIVE_DATE_COLUMN));
 	parts.rows->select_list.push_back(std::move(parts.date));
