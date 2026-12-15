@@ -111,6 +111,9 @@ string FindTimeZoneDependency(ClientContext &context, const SelectStatement &sta
 void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting) {
 	for (auto &entry :
 	     {std::make_pair(TIME_ZONE_SETTING, setting.time_zone), std::make_pair(CALENDAR_SETTING, setting.calendar)}) {
+		if (entry.second.empty()) {
+			continue;
+		}
 		auto result = connection.Query(string("SET ") + entry.first + " = " + SQLString::ToString(entry.second));
 		if (result->HasError()) {
 			result->ThrowError();

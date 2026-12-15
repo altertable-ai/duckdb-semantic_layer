@@ -37,7 +37,7 @@ SemanticTimeSetting GetSessionTimeSetting(ClientContext &context);
 //! and the like), or an empty string
 string FindTimeZoneDependency(ClientContext &context, const SelectStatement &statement);
 
-//! Runs SET TimeZone and SET Calendar on `connection`, throwing the query's error
+//! Runs SET TimeZone and SET Calendar on `connection` (skipping an empty one), throwing the query's error
 void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting);
 
 } // namespace duckdb

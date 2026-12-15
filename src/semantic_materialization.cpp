@@ -411,6 +411,21 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 			status.reason = "it has not been built yet (refresh it)";
 			return status;
 		}
+		// the stored values are computed in the recorded setting: a session with another one reads the sources
+		if (materialization.time_zone_dependent) {
+			auto session = GetSessionTimeSetting(context);
+			auto &recorded = materialization.time_setting;
+			if (!StringUtil::CIEquals(session.time_zone, recorded.time_zone)) {
+				status.reason = "it stores values computed in time zone " + recorded.time_zone + " (" +
+				                materialization.time_zone_reason + "); this session's TimeZone is " + session.time_zone;
+				return status;
+			}
+			if (!StringUtil::CIEquals(session.calendar, recorded.calendar)) {
+				status.reason = "it stores values computed with calendar " + recorded.calendar + " (" +
+				                materialization.time_zone_reason + "); this session's Calendar is " + session.calendar;
+				return status;
+			}
+		}
 		watermark = state.watermark;
 		stored_watermark = state.stored_watermark;
 		verified_at = state.verified_at;

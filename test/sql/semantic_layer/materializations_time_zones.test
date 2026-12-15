@@ -100,3 +100,149 @@ SELECT name, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name IN
 by_day	UTC
 by_day_paris	Europe/Paris
 pinned	America/New_York
+
+# the zone-dependent values are read only in the zone they were built in
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ALTER SEMANTIC VIEW tz DROP MATERIALIZATION by_day_paris;
+
+statement ok
+ALTER SEMANTIC VIEW tz DROP MATERIALIZATION by_day_jp;
+
+statement ok
+ALTER SEMANTIC VIEW tz DROP MATERIALIZATION late;
+
+statement ok
+ALTER SEMANTIC VIEW tz REFRESH MATERIALIZATION by_day;
+
+statement ok
+ALTER SEMANTIC VIEW tz REFRESH MATERIALIZATION by_hour;
+
+statement ok
+ALTER SEMANTIC VIEW tz REFRESH MATERIALIZATION pinned;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day';
+----
+false	it stores values computed in time zone UTC (CAST(timestamp AS DATE)); this session's TimeZone is Europe/Paris
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-02	2
+
+query I
+SELECT sql NOT ILIKE '%tz__by_day%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.day METRICS events.event_count)');
+----
+true
+
+# MAX_STALENESS does not override it
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day';
+----
+false
+
+# an independent materialization is read from every zone
+query I
+SELECT sql ILIKE '%tz__by_hour%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.utc_hour METRICS events.event_count)');
+----
+true
+
+# a pinned zone is read only in that zone
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'pinned';
+----
+false
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'pinned';
+----
+true
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day';
+----
+false
+
+statement ok
+SET TimeZone = 'UTC';
+
+# another calendar does not read it either
+statement ok
+SET Calendar = 'japanese';
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day';
+----
+false	it stores values computed with calendar gregorian (CAST(timestamp AS DATE)); this session's Calendar is japanese
+
+statement ok
+SET Calendar = 'gregorian';
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day';
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01	1
+2026-01-02	1
+
+endloop
+
+# a prepared statement re-checks the session's zone
+statement ok
+PREPARE q AS SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query II
+EXECUTE q;
+----
+2026-01-02	2
+
+statement ok
+SET TimeZone = 'UTC';
+
+# a zone pinned on an independent materialization builds, refreshes and is read from any zone
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION utc_pinned TIME_ZONE = 'Asia/Tokyo' AS DIMENSIONS events.utc_hour METRICS events.event_count;
+
+statement ok
+ALTER SEMANTIC VIEW tz REFRESH MATERIALIZATION utc_pinned;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'utc_pinned';
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tz DIMENSIONS events.utc_hour METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01 23:00:00	1
+2026-01-02 10:00:00	1
+
+statement ok
+ALTER SEMANTIC VIEW tz REFRESH MATERIALIZATION utc_pinned FULL;
+
+statement ok
+SET TimeZone = 'UTC';

@@ -703,7 +703,7 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 
 ```sql
 ALTER SEMANTIC VIEW <view> ADD MATERIALIZATION [IF NOT EXISTS] <name>
-  [REFRESH_MODE = AUTO | FULL | INCREMENTAL] [IN <database>[.<schema>]]
+  [REFRESH_MODE = AUTO | FULL | INCREMENTAL] [TIME_ZONE = '<zone>'] [IN <database>[.<schema>]]
   AS DIMENSIONS <dimension> [, ...] METRICS <metric> [, ...]
 ALTER SEMANTIC VIEW <view> REFRESH MATERIALIZATION <name> [AUTO | FULL | INCREMENTAL]
 ALTER SEMANTIC VIEW <view> DROP MATERIALIZATION [IF EXISTS] <name>
@@ -776,6 +776,15 @@ macros can be replaced without changing any source snapshot. Materializations us
 and require `MAX_STALENESS` to be read. Prepared statements check freshness again at every execution.
 `SHOW SEMANTIC MATERIALIZATIONS` tells whether each materialization is usable and why not (or that it is read with
 inserted rows).
+
+**Time zones.** A value computed from a `TIMESTAMP WITH TIME ZONE` (a `DATE` cast, `date_trunc`, `date_part`,
+`current_date`, ...) depends on the session's `TimeZone` and `Calendar`. A materialization storing such values
+records the setting it was added in (`TIME_ZONE = '<zone>'` picks another zone; a `Calendar` other than gregorian is
+recorded too), builds and refreshes in it whatever the session, and is read only by sessions with the same
+`TimeZone` and `Calendar`: other sessions read the sources, even within `MAX_STALENESS` (`SHOW SEMANTIC
+MATERIALIZATIONS` tells why). Its `time_zone` column shows the zone (`UTC (japanese)` with a calendar), and is NULL
+for a materialization independent of the setting: `date_trunc('hour', timezone('UTC', ts))` is readable from every
+zone. A zone-dependent expression inside a subquery is not detected.
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
