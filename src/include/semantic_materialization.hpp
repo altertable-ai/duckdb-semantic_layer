@@ -21,6 +21,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_query_compiler.hpp"
+#include "semantic_time_zone.hpp"
 
 namespace duckdb {
 
@@ -141,6 +142,12 @@ public:
 	//! What its tables hold (a hash of the queries building them): stored tables with the same fingerprint, at a
 	//! known watermark, can be reattached as they are
 	string fingerprint;
+	//! The time setting its stored values are computed in (its definition's), and whether they depend on it: the
+	//! materialization is built, refreshed and read in that setting. `time_zone_reason` is the first expression that
+	//! depends on it.
+	SemanticTimeSetting time_setting;
+	bool time_zone_dependent = false;
+	string time_zone_reason;
 
 	shared_ptr<SemanticMaterializationState> state;
 

@@ -1,0 +1,102 @@
+# name: test/sql/semantic_layer/materializations_time_zones.test
+# description: materializations storing time-zone-dependent values record the TimeZone / Calendar they are built in
+# group: [semantic_layer]
+
+require semantic_layer
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE events (uuid INT, "timestamp" TIMESTAMPTZ);
+
+statement ok
+INSERT INTO events VALUES (1, '2026-01-01 23:30:00+00'), (2, '2026-01-02 10:00:00+00');
+
+statement ok
+CREATE SEMANTIC VIEW tz TABLES (events AS events PRIMARY KEY (uuid))
+  DIMENSIONS (events.day AS CAST(events."timestamp" AS DATE),
+              events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")),
+              events.ts AS events."timestamp")
+  METRICS (events.event_count AS count(*), events.first_at AS min(events."timestamp"),
+           events.late AS count(*) FILTER (WHERE date_part('hour', events."timestamp") >= 12));
+
+statement ok
+ALTER SEMANTIC VIEW tz SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION by_day AS DIMENSIONS events.day METRICS events.event_count;
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION by_hour AS DIMENSIONS events.utc_hour METRICS events.event_count, events.first_at;
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION late AS DIMENSIONS events.utc_hour METRICS events.late;
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION pinned TIME_ZONE = 'America/New_York' AS DIMENSIONS events.day METRICS events.event_count;
+
+query II
+SELECT name, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) ORDER BY name;
+----
+by_day	UTC
+by_hour	NULL
+late	UTC
+pinned	America/New_York
+
+# the time zone must be a string
+statement error
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION bad TIME_ZONE = 42 AS DIMENSIONS events.day METRICS events.event_count;
+----
+syntax error
+
+# a non-gregorian calendar is recorded with the zone
+statement ok
+SET Calendar = 'japanese';
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION by_day_jp AS DIMENSIONS events.day METRICS events.event_count;
+
+query I
+SELECT time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name = 'by_day_jp';
+----
+UTC (japanese)
+
+statement ok
+SET Calendar = 'gregorian';
+
+# metric_time.day of a TIMESTAMPTZ row compiles to a zone-dependent cast
+statement ok
+CREATE SEMANTIC VIEW tz_time TABLES (events AS events PRIMARY KEY (uuid) TIME ("timestamp"))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW tz_time ADD MATERIALIZATION by_metric_day AS DIMENSIONS metric_time.day METRICS events.event_count;
+
+query II
+SELECT name, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz_time);
+----
+by_metric_day	UTC
+
+# a dependent materialization captures the zone of the session adding it
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+statement ok
+ALTER SEMANTIC VIEW tz ADD MATERIALIZATION by_day_paris AS DIMENSIONS events.day METRICS events.event_count;
+
+# later ALTERs replan it without picking up the new session's zone
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+ALTER SEMANTIC VIEW tz SET COMMENT = 'replanned';
+
+query II
+SELECT name, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tz) WHERE name IN ('by_day', 'by_day_paris', 'pinned') ORDER BY name;
+----
+by_day	UTC
+by_day_paris	Europe/Paris
+pinned	America/New_York

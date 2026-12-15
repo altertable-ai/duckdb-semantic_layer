@@ -207,7 +207,9 @@ const char *const SEMANTIC_VIEW_RULES[] = {
     "'AS' SemanticQueryPiece*",
     "SemanticMaterializationOption <- SemanticMaterializationWarehouse / "
     "SemanticMaterializationRefreshMode / "
+    "SemanticMaterializationTimeZone / "
     "SemanticMaterializationStorage",
+    "SemanticMaterializationTimeZone <- 'TIME_ZONE' '=' StringLiteral",
     "SemanticMaterializationStorage <- 'IN' QualifiedName",
     "SemanticMaterializationWarehouse <- 'WAREHOUSE' '=' ColId",
     "SemanticMaterializationRefreshMode <- 'REFRESH_MODE' '=' "
@@ -769,6 +771,8 @@ SemanticRefreshMode RefreshMode(const string &keyword) {
 
 // 'ADD' 'MATERIALIZATION' IfNotExists? ColId SemanticMaterializationOption*
 // 'AS' SemanticQueryPiece*
+// SemanticMaterializationOption: 'WAREHOUSE' '=' ColId / 'REFRESH_MODE' '=' mode / 'TIME_ZONE' '=' StringLiteral /
+// 'IN' QualifiedName
 unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer, ParseResult &action,
                                                      const SemanticQualifiedName &view, bool if_exists) {
 	auto &list = List(action);
@@ -789,6 +793,9 @@ unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer
 			bool has_schema = !storage.schema.empty();
 			materialization.storage_catalog = has_schema ? storage.schema : storage.name;
 			materialization.storage_schema = has_schema ? storage.name : string();
+		} else if (Is(option, "SemanticMaterializationTimeZone")) {
+			// 'TIME_ZONE' '=' StringLiteral
+			materialization.time_zone = transformer.Transform<string>(List(option).GetChild(2));
 		} else {
 			// 'REFRESH_MODE' '=' ('AUTO' / 'FULL' / 'INCREMENTAL')
 			materialization.refresh_mode = RefreshMode(Keyword(List(option).GetChild(2)));

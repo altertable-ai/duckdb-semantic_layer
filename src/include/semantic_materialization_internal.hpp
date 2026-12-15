@@ -25,8 +25,9 @@ static constexpr const char *SEMANTIC_MATERIALIZATION_SCHEMA = "__semantic_mater
 static constexpr const char *SEMANTIC_MATERIALIZATION_METADATA = "__sv_materializations";
 
 //! Analyzes one materialization of `model`
+//! (`parsed` records the session's time setting when the materialization depends on it and has none)
 shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &context, SemanticModel &model,
-                                                                const ParsedSemanticMaterialization &parsed);
+                                                                ParsedSemanticMaterialization &parsed);
 
 //! The state kind of an aggregate call (resolved) with result type `type`
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type);
