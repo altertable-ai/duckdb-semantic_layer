@@ -132,13 +132,29 @@ public:
 
 	SemanticMaterializationRefreshResult Refresh(SemanticRefreshMode mode) {
 		map<string, idx_t> watermark;
+		map<string, idx_t> stored_watermark;
 		bool built;
 		string unbuilt_reason;
 		{
 			lock_guard<mutex> guard(state.lock);
 			watermark = state.watermark;
+			stored_watermark = state.stored_watermark;
 			built = state.built;
 			unbuilt_reason = built ? string() : state.last_refresh_detail;
+		}
+		if (built) {
+			// the stored rows are at the watermark stamped on them, as this refresh's transaction sees them: another
+			// instance may have refreshed them since this one did
+			SemanticStoredStamp stamp;
+			// (a missing table is rebuilt, see FullRefreshReason)
+			ReadStoredStamp(*connection.context, state.catalog, state.schema, state.tables, stamp);
+			if (stamp.Stamped() && stamp.fingerprint != materialization.fingerprint) {
+				built = false;
+				unbuilt_reason = "its tables were built from another definition";
+			} else if (stamp.Stamped() && stamp.watermark != stored_watermark) {
+				watermark = stamp.watermark;
+				stored_watermark = stamp.watermark;
+			}
 		}
 		auto snapshots = ReadChanges(watermark);
 		auto why_full = FullRefreshReason(mode, built, watermark, snapshots.changes, unbuilt_reason);
@@ -166,6 +182,9 @@ public:
 		} else if (result.outcome != "NONE") {
 			UpdateMetadata(connection, materialization, state, result.watermark, result.verified_at, result.outcome,
 			               result.detail);
+		} else {
+			// nothing is written: the stored tables keep their stamp
+			result.stored_watermark = stored_watermark;
 		}
 		return result;
 	}
@@ -173,8 +192,8 @@ public:
 private:
 	SemanticMaterializationRefreshResult Result(const map<string, idx_t> &current, string outcome,
 	                                            string detail) const {
-		return {inventory.complete ? current : map<string, idx_t>(), Timestamp::GetCurrentTimestamp(),
-		        std::move(outcome), std::move(detail)};
+		auto watermark = inventory.complete ? current : map<string, idx_t>();
+		return {watermark, watermark, Timestamp::GetCurrentTimestamp(), std::move(outcome), std::move(detail)};
 	}
 
 	//! One metadata query per source catalog, before row images are read at explicit snapshots.
@@ -588,6 +607,7 @@ void SemanticMaterializationRefreshResult::Publish(SemanticMaterializationState 
 	lock_guard<mutex> guard(state.lock);
 	state.built = true;
 	state.watermark = watermark;
+	state.stored_watermark = stored_watermark;
 	state.verified_at = verified_at;
 	state.last_refresh = outcome;
 	state.last_refresh_detail = detail;
@@ -632,7 +652,8 @@ SemanticMaterializationRefreshResult BuildSemanticMaterialization(ClientContext 
 				                                      state.schema, table);
 			}
 			if (exists) {
-				return {state.watermark, state.verified_at, state.last_refresh, state.last_refresh_detail};
+				return {state.watermark, state.stored_watermark, state.verified_at, state.last_refresh,
+				        state.last_refresh_detail};
 			}
 		}
 		break;

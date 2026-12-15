@@ -29,6 +29,10 @@ struct SemanticSourceTable {
 	bool Tracked() const {
 		return !catalog.empty();
 	}
+	//! catalog.schema.table, for messages
+	string QualifiedName() const {
+		return catalog + "." + schema + "." + table;
+	}
 };
 
 //! Which kinds of row changes a table had between two snapshots

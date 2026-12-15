@@ -75,6 +75,7 @@ public:
 		BuildRelationships();
 		BuildGraph();
 		BuildMembers();
+		ResolveMemberKeys();
 		ResolveMembers();
 		ResolveOffsets();
 		ResolveCumulatives();
@@ -251,21 +252,120 @@ private:
 			if (rel.from_table == rel.to_table) {
 				Fail("Relationship \"%s\": logical table \"%s\" cannot reference itself", rel.name, from.name);
 			}
-			rel.from_columns = ResolveColumns(from, parsed.from_columns, "Relationship");
+			ResolveReferencingKey(from, parsed, rel);
 			if (parsed.is_range) {
 				ResolveRangeReference(parsed, rel);
 			} else {
 				ResolveKeyReference(parsed, rel);
 			}
+			if (!rel.IsEquiJoin() || model->IsTimeSpine(rel.to_table)) {
+				// ASOF, range and TIME relationships are keyed by columns
+				ResolveColumns(from, rel.from_columns, "Relationship");
+			}
 			if (model->IsTimeSpine(rel.to_table)) {
 				CheckTimeSpineReference(rel);
 			}
-			// never walk from the time spine back to a table, even when the referencing column is a key
-			rel.one_to_one = !rel.is_range && rel.asof_index == DConstants::INVALID_INDEX &&
-			                 !model->IsTimeSpine(rel.to_table) && from.IsKey(rel.from_columns);
+			// never walk from the time spine back to a table, even when the referencing column is a key (a name that
+			// is not a column, keying the relationship by a member, is never one)
+			rel.one_to_one = rel.IsEquiJoin() && !model->IsTimeSpine(rel.to_table) && from.IsKey(rel.from_columns);
 			model->relationships.push_back(std::move(rel));
 		}
 		AddTimeRelationships(names);
+	}
+
+	//! The referencing columns of a relationship. A name that is not a column of the table names one of its dimensions
+	//! or facts, resolved once the members are known (ResolveMemberKeys)
+	void ResolveReferencingKey(const SemanticTable &from, const ParsedSemanticRelationship &parsed,
+	                           SemanticRelationship &rel) {
+		case_insensitive_set_t seen;
+		for (auto &column : parsed.from_columns) {
+			auto entry = from.columns.find(column);
+			auto resolved = entry == from.columns.end() ? column : from.column_names[entry->second];
+			if (!seen.insert(resolved).second) {
+				Fail("Duplicate Relationship column \"%s\" in logical table \"%s\"", resolved, from.name);
+			}
+			rel.from_columns.push_back(resolved);
+		}
+		rel.from_members.assign(rel.from_columns.size(), DConstants::INVALID_INDEX);
+		rel.from_values.resize(rel.from_columns.size());
+	}
+
+	//! The members naming the referencing keys that are not columns
+	void ResolveMemberKeys() {
+		for (auto &rel : model->relationships) {
+			auto &from = model->tables[rel.from_table];
+			for (idx_t c = 0; c < rel.from_columns.size(); c++) {
+				auto &name = rel.from_columns[c];
+				if (from.columns.count(name)) {
+					continue;
+				}
+				auto member = model->FindMember(rel.from_table, name);
+				if (!member.IsValid() || !model->members[member.GetIndex()].IsRowLevel()) {
+					Fail("Relationship column \"%s\" does not exist in logical table \"%s\"", name, from.name);
+				}
+				rel.from_members[c] = member.GetIndex();
+				name = model->members[member.GetIndex()].Name();
+			}
+		}
+	}
+
+	//! The values of the member keys (SemanticRelationship::from_values): computable before the join, which they do
+	//! not need themselves (directly or through the keys of the joins they need)
+	void ResolveMemberKeyValues(SemanticAnalyzer &analyzer) {
+		// per relationship, those on the paths its member keys read through
+		vector<vector<idx_t>> needs(model->relationships.size());
+		for (idx_t r = 0; r < model->relationships.size(); r++) {
+			auto &rel = model->relationships[r];
+			for (idx_t c = 0; c < rel.from_columns.size(); c++) {
+				auto m = rel.from_members[c];
+				if (m == DConstants::INVALID_INDEX) {
+					continue;
+				}
+				auto &member = model->members[m];
+				auto what = "Relationship \"" + rel.name + "\" keyed by " + What(m);
+				rel.from_values[c] = MemberKeyValue(analyzer, *member.resolved, what);
+				set<idx_t> tables;
+				analyzer.RowTables(*member.resolved, member.table, tables, what);
+				for (auto table : tables) {
+					if (model->IsTimeSpine(table)) {
+						Fail("%s: the dimension cannot read the time spine", what);
+					}
+					for (auto &edge : model->Path(member.table, table)) {
+						needs[r].push_back(edge.relationship);
+					}
+				}
+			}
+		}
+		auto cycle = FindCycle(needs);
+		if (!cycle.empty()) {
+			Fail("Relationship \"%s\" is keyed by a dimension that reads through the relationship itself",
+			     model->relationships[cycle[0]].name);
+		}
+	}
+
+	//! A row-level member key's value with its members expanded: columns only, without aggregates, window functions
+	//! or subqueries
+	unique_ptr<ParsedExpression> MemberKeyValue(SemanticAnalyzer &analyzer, const ParsedExpression &expr,
+	                                            const string &what) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY ||
+		    expr.GetExpressionClass() == ExpressionClass::WINDOW || analyzer.IsAggregate(expr)) {
+			Fail("%s: the dimension must be a row-level expression without aggregates, window functions or subqueries",
+			     what);
+		}
+		auto ref = SemanticMarkers::Classify(expr);
+		if (ref.Is(SemanticRefKind::MEMBER)) {
+			auto &member = model->members[ref.index];
+			if (!member.IsRowLevel()) {
+				Fail("%s: the dimension cannot read a metric", what);
+			}
+			auto result = MemberKeyValue(analyzer, *member.resolved, what);
+			result->SetAlias(expr.GetAlias());
+			return result;
+		}
+		auto result = expr.Copy();
+		ParsedExpressionIterator::EnumerateChildren(
+		    *result, [&](unique_ptr<ParsedExpression> &child) { child = MemberKeyValue(analyzer, *child, what); });
+		return result;
 	}
 
 	//! A relationship into the time spine references its day from one DATE or timestamp column
@@ -295,6 +395,8 @@ private:
 			rel.from_table = t;
 			rel.to_table = model->time_spine.GetIndex();
 			rel.from_columns = {table.time_column};
+			rel.from_members = {DConstants::INVALID_INDEX};
+			rel.from_values.resize(1);
 			rel.to_columns = {SEMANTIC_TIME_SPINE_COLUMN};
 			rel.is_default = true;
 			if (!names.insert(rel.name).second) {
@@ -718,6 +820,7 @@ private:
 				CheckMetric(analyzer, m, what);
 			}
 		}
+		ResolveMemberKeyValues(analyzer);
 	}
 
 	//! time_shift() / cumulative() are query-time forms of OFFSET / CUMULATIVE, and AGG(<metric>) [FILTER (WHERE ...)]

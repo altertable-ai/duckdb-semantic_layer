@@ -60,7 +60,13 @@ public:
 	//! A column of the time spine is the day of `reader`'s TIME (SemanticModel::TimeReader).
 	unique_ptr<ParsedExpression> ColumnReference(idx_t table, const string &column,
 	                                             idx_t reader = DConstants::INVALID_INDEX);
+	//! Referencing key `c` of relationship `rel` (whose from_table this scope reaches): its column, or the value of the
+	//! dimension it is keyed by
+	unique_ptr<ParsedExpression> ReferencingKey(const SemanticRelationship &rel, idx_t c);
 	unique_ptr<TableRef> BuildFrom() const;
+	SemanticAliasGenerator &Aliases() {
+		return aliases;
+	}
 
 	optional_ptr<SemanticBlockDependencies> Dependencies() const {
 		return dependencies;
@@ -76,7 +82,9 @@ private:
 	struct Joined {
 		idx_t table;
 		SemanticEdge edge;
-		idx_t parent_table;
+		//! Per key of the relationship: the parent side compared with the joined table's column (a column of the
+		//! parent table, or the value of a member key)
+		vector<unique_ptr<ParsedExpression>> parent_keys;
 	};
 
 	string AliasOf(idx_t table) const;
@@ -85,6 +93,8 @@ private:
 	//! metric_time.day: the TIME column of the table whose relationship enters the spine (joined like any of its
 	//! columns), cast to DATE. The spine itself is never joined.
 	unique_ptr<ParsedExpression> TimeColumn(idx_t spine, idx_t reader);
+	//! A member key's value (SemanticRelationship::from_values: columns only) read in this scope
+	unique_ptr<ParsedExpression> ColumnValues(const ParsedExpression &expr);
 	unique_ptr<ParsedExpression> RangeLookup(const vector<SemanticEdge> &path, idx_t range_at, idx_t table,
 	                                         const string &column);
 

@@ -1,0 +1,365 @@
+# name: test/sql/semantic_layer/materializations_rollups.test
+# description: per-parent rollups: aggregating dimensions read from materializations, tables joined back to the stored rows, relationships keyed by a dimension, arg_min / arg_max states
+# group: [semantic_layer]
+
+require semantic_layer
+
+statement ok
+CREATE TABLE customers (id INTEGER, segment VARCHAR);
+
+statement ok
+INSERT INTO customers VALUES (1, 'retail'), (2, 'pro'), (3, 'retail'), (4, NULL);
+
+# devices re-assigned to another customer: the order's buyer is the device's customer, else the order's own
+statement ok
+CREATE TABLE devices (device VARCHAR, customer_id INTEGER);
+
+statement ok
+INSERT INTO devices VALUES ('d2', 1);
+
+# traps: a NULL amount, an orphan customer (99), a NULL customer, a NULL date, a NULL channel; customers 3 and 4 have
+# no orders
+statement ok
+CREATE TABLE orders (id INTEGER, device VARCHAR, customer_id INTEGER, amount INTEGER, ordered_at DATE, channel VARCHAR);
+
+statement ok
+INSERT INTO orders VALUES
+  (1, 'd1', 1, 10, '2026-01-05', 'web'),
+  (2, 'd1', 1, NULL, '2026-01-03', 'app'),
+  (3, 'd2', 2, 30, '2026-02-10', 'web'),
+  (4, 'd3', 2, 5, '2026-02-01', NULL),
+  (5, 'd4', 99, 7, '2026-03-01', 'web'),
+  (6, 'd5', NULL, 1, '2026-03-02', 'app'),
+  (7, 'd3', 2, 8, NULL, 'app');
+
+statement ok
+CREATE SEMANTIC VIEW shop
+  TABLES (o AS orders PRIMARY KEY (id), d AS devices PRIMARY KEY (device), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (device) REFERENCES d, o (buyer) REFERENCES c)
+  DIMENSIONS (
+    o.device AS o.device,
+    o.stored_customer AS o.customer_id,
+    o.buyer AS COALESCE(d.customer_id, o.customer_id),
+    o.ordered_at AS o.ordered_at,
+    c.id AS c.id,
+    c.segment AS c.segment,
+    c.first_order_at AS MIN(o.ordered_at),
+    c.last_order_at AS MAX(o.ordered_at),
+    c.first_channel AS arg_min(o.channel, o.ordered_at),
+    c.order_total AS SUM(o.amount),
+    c.order_count AS COUNT(o.id),
+    c.channel_count AS COUNT(DISTINCT o.channel))
+  METRICS (
+    c.customers AS COUNT(*),
+    o.revenue AS SUM(o.amount),
+    o.orders AS COUNT(*),
+    o.order_ids AS COUNT(o.id),
+    o.first_at AS MIN(o.ordered_at),
+    o.last_at AS MAX(o.ordered_at),
+    o.first_channel AS arg_min(o.channel, o.ordered_at),
+    o.last_channel AS max_by(o.channel, o.ordered_at),
+    o.channels AS COUNT(DISTINCT o.channel));
+
+# a relationship keyed by a dimension is listed with its name
+query II
+SELECT property, property_value FROM (DESCRIBE SEMANTIC VIEW shop) WHERE object_name = 'o_to_c' AND property IN ('FOREIGN_KEY', 'REF_KEY') ORDER BY 1;
+----
+FOREIGN_KEY	[buyer]
+REF_KEY	[id]
+
+# DuckDB tables are not change-tracked: materializations are read within MAX_STALENESS
+statement ok
+ALTER SEMANTIC VIEW shop SET MAX_STALENESS = 3600;
+
+# the immutable grain of the orders: their device and stored customer (the buyer is resolved when reading)
+statement ok
+ALTER SEMANTIC VIEW shop ADD MATERIALIZATION by_device
+  AS DIMENSIONS o.device, o.stored_customer
+     METRICS o.revenue, o.orders, o.order_ids, o.first_at, o.last_at, o.first_channel, o.last_channel;
+
+query II
+SELECT name, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop);
+----
+by_device	true
+
+# aggregating dimensions read the stored states, joined to the devices and rolled up per buyer
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.first_order_at, c.last_order_at, c.first_channel, c.order_total, c.order_count)');
+----
+true
+
+# grouped by an aggregating dimension
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS date_trunc(''month'', c.first_order_at) AS cohort METRICS c.customers)');
+----
+true
+
+# filtered on an aggregating dimension
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id METRICS c.customers WHERE c.last_order_at >= DATE ''2026-02-05'')');
+----
+true
+
+# another table's dimensions, joined back to the stored rows (the buyer through the devices, then the customers)
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue, o.orders, o.first_channel, o.last_channel)');
+----
+true
+
+# an aggregating dimension of the customers as a dimension of an order metric: both read the stored rows
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.first_order_at METRICS o.revenue)');
+----
+true
+
+# at the grain of the orders, their metric reads the orders, the customers' first order the stored rows
+query I
+SELECT sql ILIKE '%shop__by_device%' AND sql ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS o.ordered_at - c.first_order_at AS days_since_first METRICS o.orders)');
+----
+true
+
+# COUNT(DISTINCT ...) is stored as it is: it cannot be rolled up from the device grain
+query I
+SELECT sql ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.channel_count)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query IIIIII
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.first_order_at, c.last_order_at, c.first_channel, c.order_total, c.order_count) ORDER BY 1;
+----
+1	2026-01-03	2026-02-10	app	40	3
+2	2026-02-01	2026-02-01	NULL	13	2
+3	NULL	NULL	NULL	NULL	0
+4	NULL	NULL	NULL	NULL	0
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS date_trunc('month', c.first_order_at) AS cohort METRICS c.customers) ORDER BY 1 NULLS LAST;
+----
+2026-01-01 00:00:00	1
+2026-02-01 00:00:00	1
+NULL	2
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id METRICS c.customers WHERE c.last_order_at >= DATE '2026-02-05') ORDER BY 1;
+----
+1	1
+
+query I
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id WHERE c.order_count = 0) ORDER BY 1;
+----
+3
+4
+
+query IIIII
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue, o.orders, o.first_channel, o.last_channel) ORDER BY 1 NULLS LAST;
+----
+pro	13	2	NULL	NULL
+retail	40	3	app	web
+NULL	8	2	web	app
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.first_order_at METRICS o.revenue) ORDER BY 1 NULLS LAST;
+----
+2026-01-03	40
+2026-02-01	13
+NULL	8
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS o.ordered_at - c.first_order_at AS days_since_first METRICS o.orders) ORDER BY 1 NULLS LAST;
+----
+0	2
+2	1
+38	1
+NULL	3
+
+query IIII
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS o.buyer METRICS o.revenue, o.first_at, o.last_channel) ORDER BY 1 NULLS LAST;
+----
+1	40	2026-01-03	web
+2	13	2026-02-01	NULL
+99	7	2026-03-01	web
+NULL	1	2026-03-02	app
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.channel_count) ORDER BY 1;
+----
+1	2
+2	1
+3	0
+4	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# at its own grain, a stored COUNT(DISTINCT ...) answers the child aggregation; a customer without orders counts 0
+statement ok
+ALTER SEMANTIC VIEW shop ADD MATERIALIZATION by_buyer AS DIMENSIONS o.buyer METRICS o.channels;
+
+query I
+SELECT sql ILIKE '%shop__by_buyer%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.channel_count)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.channel_count) ORDER BY 1;
+----
+1	2
+2	1
+3	0
+4	0
+
+statement ok
+ALTER SEMANTIC VIEW shop DROP MATERIALIZATION by_buyer;
+
+statement ok
+ALTER SEMANTIC VIEW shop DROP MATERIALIZATION by_device;
+
+# the referenced key stored: the customers are joined back on it (NULL for orders without a customer row)
+statement ok
+ALTER SEMANTIC VIEW shop ADD MATERIALIZATION by_customer AS DIMENSIONS c.id METRICS o.revenue, o.first_at, o.order_ids;
+
+query I
+SELECT sql ILIKE '%shop__by_customer%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue)');
+----
+true
+
+query I
+SELECT sql ILIKE '%shop__by_customer%' AND sql NOT ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.first_order_at, c.order_count)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue) ORDER BY 1 NULLS LAST;
+----
+pro	13
+retail	40
+NULL	8
+
+query III
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.first_order_at, c.order_count) ORDER BY 1;
+----
+1	2026-01-03	3
+2	2026-02-01	2
+3	NULL	0
+4	NULL	0
+
+# an aggregate the materialization does not store reads the sources
+query I
+SELECT sql ILIKE '%main.orders AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.id, c.last_order_at)');
+----
+true
+
+statement ok
+DROP SEMANTIC VIEW shop;
+
+# arg_min / arg_max states roll up: the value of the row with the extreme key, among rows where neither is NULL
+statement ok
+CREATE TABLE events (id INTEGER, who INTEGER, ts INTEGER, ev VARCHAR);
+
+statement ok
+INSERT INTO events VALUES (1, 1, 5, 'a'), (2, 1, 3, NULL), (3, 1, 4, 'c'), (4, 2, 9, 'd'), (5, 2, NULL, 'z'), (6, 3, 1, NULL);
+
+statement ok
+CREATE SEMANTIC VIEW ev
+  TABLES (e AS events PRIMARY KEY (id))
+  DIMENSIONS (e.who AS e.who, e.id AS e.id)
+  METRICS (
+    e.first AS arg_min(e.ev, e.ts),
+    e.last AS max_by(e.ev, e.ts),
+    e.first_app AS arg_min(e.ev, e.ts) FILTER (WHERE e.ev <> 'c'),
+    e.top AS arg_max(e.ev, e.ts, 2));
+
+statement ok
+ALTER SEMANTIC VIEW ev SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW ev ADD MATERIALIZATION fine AS DIMENSIONS e.who, e.id METRICS e.first, e.last, e.first_app, e.top;
+
+query I
+SELECT sql ILIKE '%arg_min(__sv_mat.s0_val, __sv_mat.s0_key)%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(ev DIMENSIONS e.who METRICS e.first, e.last, e.first_app)');
+----
+true
+
+# the top-N form is stored as it is: rolling it up reads the sources
+query I
+SELECT sql ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(ev DIMENSIONS e.who METRICS e.top)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query IIII
+SELECT * FROM SEMANTIC_VIEW(ev DIMENSIONS e.who METRICS e.first, e.last, e.first_app) ORDER BY 1;
+----
+1	c	a	a
+2	d	d	d
+3	NULL	NULL	NULL
+
+query III
+SELECT * FROM SEMANTIC_VIEW(ev METRICS e.first, e.last, e.first_app);
+----
+c	d	a
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# relationships keyed by a dimension: the name is not a column, and the dimension must be computable before the join
+statement error
+CREATE SEMANTIC VIEW bad
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (nope) REFERENCES c)
+  DIMENSIONS (c.segment AS c.segment);
+----
+Relationship column "nope" does not exist in logical table "o"
+
+statement error
+CREATE SEMANTIC VIEW bad
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (revenue) REFERENCES c)
+  DIMENSIONS (c.segment AS c.segment)
+  METRICS (o.revenue AS SUM(o.amount));
+----
+Relationship column "revenue" does not exist in logical table "o"
+
+statement error
+CREATE SEMANTIC VIEW bad
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (buyer) REFERENCES c)
+  DIMENSIONS (o.buyer AS c.id, c.segment AS c.segment);
+----
+keyed by a dimension that reads through the relationship itself
+
+statement error
+CREATE SEMANTIC VIEW bad
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (buyer) REFERENCES c)
+  DIMENSIONS (o.buyer AS (SELECT 1), c.segment AS c.segment);
+----
+the dimension must be a row-level expression without aggregates, window functions or subqueries
+
+# columns win over dimensions of the same name
+statement ok
+CREATE SEMANTIC VIEW named
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (customer_id) REFERENCES c)
+  DIMENSIONS (o.customer_id AS o.customer_id + 1, c.segment AS c.segment)
+  METRICS (o.revenue AS SUM(o.amount));
+
+query II
+SELECT * FROM SEMANTIC_VIEW(named DIMENSIONS c.segment METRICS o.revenue) ORDER BY 1 NULLS LAST;
+----
+pro	43
+retail	10
+NULL	8

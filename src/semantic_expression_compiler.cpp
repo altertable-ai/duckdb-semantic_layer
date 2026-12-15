@@ -129,6 +129,15 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::Aggregate(const Semanti
 	return result;
 }
 
+vector<unique_ptr<ParsedExpression>> SemanticExpressionCompiler::ChildHop::ParentKeys(SemanticJoinScope &outer) const {
+	auto alias = outer.Ensure(context);
+	vector<unique_ptr<ParsedExpression>> result;
+	for (auto &column : ParentColumns()) {
+		result.push_back(ColumnRef(column, alias));
+	}
+	return result;
+}
+
 //! Correlated scalar subquery aggregating the rows of atom.home that belong to the current row of `context`
 unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const SemanticAtom &atom, idx_t context,
                                                                         SemanticJoinScope &outer, const string &what) {
@@ -139,49 +148,22 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 	auto path = model.Path(atom.home, context, atom.context.using_relationships);
 	auto &last = path.back();
 	auto &rel = model.relationships[last.relationship];
-	if (rel.asof_index != DConstants::INVALID_INDEX || rel.is_range) {
+	if (!rel.IsEquiJoin()) {
 		throw SemanticDefinitionException(
 		    "%s: aggregating the rows of \"%s\" through the ASOF / range relationship \"%s\" "
 		    "is not supported",
 		    what, model.tables[atom.home].name, rel.name);
 	}
-	auto inner = outer.Nested(atom.home, context);
-	auto node = make_uniq<SelectNode>();
-	node->select_list.push_back(Aggregate(atom, inner, what));
-	// correlate the last hop into `context` with the current row
-	auto source = path.size() >= 2 ? path[path.size() - 2].target : atom.home;
-	auto &inner_columns = last.reversed ? rel.to_columns : rel.from_columns;
-	auto &outer_columns = last.reversed ? rel.from_columns : rel.to_columns;
-	auto inner_alias = inner.Ensure(source);
-	auto outer_alias = outer.Ensure(context);
-	vector<unique_ptr<ParsedExpression>> conditions;
-	vector<unique_ptr<ParsedExpression>> missing;
-	for (idx_t c = 0; c < inner_columns.size(); c++) {
-		conditions.push_back(Compare(ExpressionType::COMPARE_EQUAL, ColumnRef(inner_columns[c], inner_alias),
-		                             ColumnRef(outer_columns[c], outer_alias)));
-		missing.push_back(
-		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, ColumnRef(outer_columns[c], outer_alias)));
-	}
-	node->where_clause = AndAll(std::move(conditions));
-	node->from_table = inner.BuildFrom();
-	if (auto dependencies = outer.Dependencies()) {
-		if (dependencies->in_dimension || outer.Depth() > 0 || path.size() != 1 || !inner.ReadsOnlyBase()) {
-			dependencies->Unsupported(
-			    "a metric aggregates rows of logical table \"" + model.tables[atom.home].name +
-			    "\" in a way incremental refresh does not follow (only aggregations of the columns of a table "
-			    "directly referencing a table of the materialization are)");
-		} else {
-			bool recorded = false;
-			for (auto &child : dependencies->children) {
-				recorded = recorded || (child.table == atom.home && child.parent == context &&
-				                        child.columns == inner_columns && child.parent_columns == outer_columns);
-			}
-			if (!recorded) {
-				dependencies->children.push_back({atom.home, context, inner_columns, outer_columns});
-			}
-		}
+	ChildHop hop {path.size() >= 2 ? path[path.size() - 2].target : atom.home, context, rel, last.reversed};
+	auto node = MaterializedChildAggregate(atom, outer, hop);
+	if (!node) {
+		node = SourceChildAggregate(atom, outer, path, hop, what);
 	}
 	// a row without a `context` row (an orphan, through a LEFT JOIN) has no aggregation, rather than an empty one
+	vector<unique_ptr<ParsedExpression>> missing;
+	for (auto &key : hop.ParentKeys(outer)) {
+		missing.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, std::move(key)));
+	}
 	auto result = make_uniq<CaseExpression>();
 	CaseCheck check;
 	check.when_expr = OrAll(std::move(missing));
@@ -189,6 +171,89 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 	result->CaseChecksMutable().push_back(std::move(check));
 	result->ElseMutable() = MakeScalarSubquery(std::move(node));
 	return std::move(result);
+}
+
+unique_ptr<SelectNode> SemanticExpressionCompiler::SourceChildAggregate(const SemanticAtom &atom,
+                                                                        SemanticJoinScope &outer,
+                                                                        const vector<SemanticEdge> &path,
+                                                                        const ChildHop &hop, const string &what) {
+	auto inner = outer.Nested(atom.home, hop.context);
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(Aggregate(atom, inner, what));
+	// correlate the last hop into `context` with the current row
+	auto inner_alias = inner.Ensure(hop.source);
+	auto parent_keys = hop.ParentKeys(outer);
+	vector<unique_ptr<ParsedExpression>> conditions;
+	for (idx_t c = 0; c < parent_keys.size(); c++) {
+		// the referencing side may be keyed by a member (never traversed in reverse)
+		auto child_key =
+		    hop.reversed ? ColumnRef(hop.ChildColumns()[c], inner_alias) : inner.ReferencingKey(hop.rel, c);
+		conditions.push_back(Compare(ExpressionType::COMPARE_EQUAL, std::move(child_key), std::move(parent_keys[c])));
+	}
+	node->where_clause = AndAll(std::move(conditions));
+	node->from_table = inner.BuildFrom();
+	if (auto dependencies = outer.Dependencies()) {
+		if (dependencies->in_dimension || outer.Depth() > 0 || path.size() != 1 || !inner.ReadsOnlyBase() ||
+		    !hop.rel.IsColumnEquiJoin()) {
+			dependencies->Unsupported(
+			    "a metric aggregates rows of logical table \"" + model.tables[atom.home].name +
+			    "\" in a way incremental refresh does not follow (only aggregations of the columns of a table "
+			    "directly referencing a table of the materialization are)");
+		} else {
+			bool recorded = false;
+			for (auto &child : dependencies->children) {
+				recorded =
+				    recorded || (child.table == atom.home && child.parent == hop.context &&
+				                 child.columns == hop.ChildColumns() && child.parent_columns == hop.ParentColumns());
+			}
+			if (!recorded) {
+				dependencies->children.push_back({atom.home, hop.context, hop.ChildColumns(), hop.ParentColumns()});
+			}
+		}
+	}
+	return node;
+}
+
+//! Whether `expr` aggregates or reads a metric (nested in an aggregate's arguments, FILTER or ORDER BY)
+static bool ReadsAggregate(SemanticAnalyzer &analyzer, const FunctionExpression &aggregate) {
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    aggregate, [&](const ParsedExpression &child) { found = found || analyzer.ContainsAggregateOrMetric(child); });
+	return found;
+}
+
+unique_ptr<SelectNode> SemanticExpressionCompiler::MaterializedChildAggregate(const SemanticAtom &atom,
+                                                                              SemanticJoinScope &outer,
+                                                                              const ChildHop &hop) {
+	// the child's rows aggregated directly
+	if (!materializations || atom.aggregate->GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    ReadsAggregate(analyzer, atom.aggregate->Cast<FunctionExpression>())) {
+		return nullptr;
+	}
+	// the row of `context` is identified by the last hop's key: its child side (rows of `source`), or its parent side
+	// (columns of `context`)
+	vector<vector<unique_ptr<ParsedExpression>>> keys(2);
+	for (idx_t c = 0; c < hop.ParentColumns().size(); c++) {
+		keys[0].push_back(hop.reversed ? SemanticMarkers::Column(hop.source, hop.ChildColumns()[c])
+		                               : hop.rel.ReferencingKey(c));
+		keys[1].push_back(SemanticMarkers::Column(hop.context, hop.ParentColumns()[c]));
+	}
+	auto read = materializations->FindChild(atom, keys, *this, outer.Aliases());
+	if (!read) {
+		return nullptr;
+	}
+	// SELECT <the stored value> FROM <stored rows> WHERE <key> = <the current row's key>
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(std::move(read->aggregates[0]));
+	node->from_table = std::move(read->table);
+	auto parent_keys = hop.ParentKeys(outer);
+	vector<unique_ptr<ParsedExpression>> conditions;
+	for (idx_t c = 0; c < parent_keys.size(); c++) {
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_EQUAL, std::move(read->dimensions[c]), std::move(parent_keys[c])));
+	}
+	node->where_clause = AndAll(std::move(conditions));
+	return node;
 }
 
 } // namespace duckdb
