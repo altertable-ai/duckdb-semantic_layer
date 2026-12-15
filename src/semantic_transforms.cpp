@@ -332,13 +332,19 @@ SemanticOffset SemanticMakeOffset(SemanticAnalyzer &analyzer, idx_t dimension, c
 SemanticCumulative SemanticMakeCumulative(SemanticAnalyzer &analyzer, idx_t dimension, const ParsedExpression *window,
                                           const string &part, SemanticCumulativePeriod period, const string &what) {
 	auto &model = analyzer.Model();
-	auto column = SemanticMarkers::Classify(*model.members[dimension].resolved);
+	auto is_grain = SemanticIsTimeSpineGrain(model, dimension);
+	auto column_member =
+	    is_grain ? model.FindMember(model.time_spine.GetIndex(), SEMANTIC_TIME_SPINE_COLUMN).GetIndex() : dimension;
+	auto column = SemanticMarkers::Classify(*model.members[column_member].resolved);
 	if (!column.Is(SemanticRefKind::COLUMN)) {
 		throw InternalException("CUMULATIVE dimension \"%s\" is not defined as a column",
 		                        model.MemberDisplayName(dimension));
 	}
 	auto &table = model.tables[column.index];
 	SemanticCumulative cumulative;
+	if (is_grain) {
+		cumulative.spine_grain = model.members[dimension].Name();
+	}
 	cumulative.dimension = dimension;
 	cumulative.table = column.index;
 	cumulative.column = column.column;
