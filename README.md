@@ -781,8 +781,9 @@ ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events IN lak
 -- identities.first_event_at AS MIN(events.timestamp) is read from it: a merge changes the result, not the table
 SELECT DATE_TRUNC('month', identities.first_event_at) AS cohort, AGG(identities.identity_count)
 FROM product_analytics GROUP BY ALL;
-``` `semantic_view_sql()` shows which tables a query reads, and
-`SET semantic_view_materializations = false` disables them.
+```
+
+`semantic_view_sql()` shows which tables a query reads, and `SET semantic_view_materializations = false` disables them.
 
 **Freshness.** Materializations of DuckLake tables record the snapshot they were built at; a query uses one only if
 none of its sources changed since (or within `MAX_STALENESS`, see below). When the only changes of a block's sources
@@ -838,8 +839,8 @@ whole UTC days and up to 2200 (zones keep their last rule after their last chang
 the sources: zones kept local mean times until then. Without a lower bound, the check starts in 1970 (or at an
 earlier upper bound). In a zone with other offsets over the range (`Asia/Kolkata` or `America/St_Johns` from UTC
 hours, `America/Caracas` before 2016, `America/Moncton`, which changed at 00:01 local time until 2006), the query
-reads the sources. Day buckets are not coarsened, nor buckets of other zones, nor any bucket in a `Calendar` other than
-gregorian.
+reads the sources. Stored day buckets are not coarsened (to the days of another zone), nor are buckets of other zones, nor
+any bucket in a `Calendar` other than gregorian.
 
 ```sql
 SET TimeZone = 'Europe/Paris';
@@ -848,6 +849,55 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics
   DIMENSIONS events.identity_uuid, date_trunc('day', events."timestamp") METRICS events.event_count
   WHERE events."timestamp" >= '2026-03-01' AND events."timestamp" < '2026-03-31');
 ```
+
+**Product analytics.** One materialization of the raw events, at the grain of a person's distinct id and the UTC hour,
+serves the People list and the people-over-time charts of a product analytics model (events keyed to identities
+through the table of identity merges):
+
+```sql
+CREATE SEMANTIC VIEW product_analytics
+  TABLES (
+    events     AS lake.pa.events PRIMARY KEY (uuid) TIME ("timestamp"),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM lake.pa.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS lake.pa.identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)            REFERENCES overrides,
+    events (resolved_identity_uuid) REFERENCES identities)
+  FACTS (PRIVATE events.resolved_identity_uuid AS COALESCE(overrides.identity_uuid, events.identity_uuid))
+  DIMENSIONS (
+    events.distinct_id   AS events.distinct_id,
+    events.identity_uuid AS events.identity_uuid,
+    events.utc_hour      AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    identities.uuid      AS identities.uuid,
+    identities.visits    AS count(DISTINCT events.session_id))
+  METRICS (
+    events.event_count AS count(*),
+    events.visits      AS count(DISTINCT events.session_id),
+    events.people      AS count(DISTINCT identities.uuid));
+
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN lake.pa
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
+     METRICS events.event_count, events.visits;
+```
+
+The materialization depends on no time zone (its `time_zone` is NULL, so every session reads it), is refreshed
+incrementally, and is read with the events inserted since its last refresh. It serves, in any session zone with whole-hour
+offsets:
+
+- the **People list**: `identities.uuid`, its aggregated dimensions (`identities.visits`) and metrics
+  (`events.event_count`), all-time or in a range, joined back to the `identities` through the resolved
+  identity: a merge appended to the overrides changes the result without a refresh;
+- **sparklines**: the same grouped by `date_trunc('day', events."timestamp")` in a range, in the session's zone;
+- **people over time**: `DIMENSIONS metric_time.day METRICS events.people` (or per `identities.is_identified`),
+  counting the identities over the stored groups.
+
+Whatever no materialization stores is computed from the sources within the same query: an aggregate of
+the events such as `identities.first_event_at AS min(events."timestamp")`, unless another materialization stores it
+(`identity_events` above), or the partial hours at the edges of a range. Deleted events make the materialization stale
+until its next `REFRESH ... INCREMENTAL`. [docs/benchmarks.md](docs/benchmarks.md#product-analytics-reads) measures
+these reads on 10M events, and `test/sql/semantic_layer/materializations_product_analytics_ducklake.test` runs the
+whole scenario in UTC and `Europe/Paris` against the sources.
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:

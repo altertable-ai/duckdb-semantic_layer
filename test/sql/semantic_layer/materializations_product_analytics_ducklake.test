@@ -1,0 +1,1052 @@
+# name: test/sql/semantic_layer/materializations_product_analytics_ducklake.test
+# description: the product analytics scenario end to end over DuckLake: People list, sparklines and people over time served from one zone-independent materialization of UTC hours, in UTC and Europe/Paris, through an identity merge, new events, a deletion and an incremental refresh
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/product_analytics.ducklake' AS pa (DATA_PATH '__TEST_DIR__/product_analytics_data');
+
+statement ok
+CREATE SCHEMA pa.analytics;
+
+statement ok
+CREATE TABLE pa.main.events (uuid VARCHAR, "timestamp" TIMESTAMPTZ, event VARCHAR, distinct_id VARCHAR, identity_uuid VARCHAR, session_id VARCHAR);
+
+statement ok
+CREATE TABLE pa.main.identity_distinct_id_overrides (distinct_id VARCHAR, identity_uuid VARCHAR, version BIGINT);
+
+statement ok
+CREATE TABLE pa.main.identities (uuid VARCHAR, is_identified BOOLEAN, first_event_at TIMESTAMPTZ, last_event_at TIMESTAMPTZ, version BIGINT, is_deleted BOOLEAN);
+
+statement ok
+CREATE VIEW pa.analytics.identities AS
+  SELECT uuid, arg_max(is_identified, version) AS is_identified, arg_max(first_event_at, version) AS first_event_at,
+         arg_max(last_event_at, version) AS last_event_at
+  FROM pa.main.identities GROUP BY uuid HAVING arg_max(is_deleted, version) = false;
+
+statement ok
+INSERT INTO pa.main.identities VALUES
+  ('i1', true, '2026-01-05 10:00:00+00', '2026-01-05 23:30:00+00', 1, false),
+  ('i2', false, '2026-01-06 11:00:00+00', '2026-01-20 08:00:00+00', 1, false),
+  ('i3', false, NULL, NULL, 1, false);
+
+statement ok
+INSERT INTO pa.main.events VALUES
+  ('e1', '2026-01-05 10:00:00+00', '$pageview', 'anon1', 'i1', 's1'),
+  ('e2', '2026-01-05 10:05:00+00', 'Signed Up', 'anon1', 'i1', 's1'),
+  ('e3', '2026-01-05 23:30:00+00', '$pageview', 'user1', 'i1', 's2'),
+  ('e4', '2026-01-06 11:00:00+00', '$pageview', 'anon2', 'i2', 's3'),
+  ('e5', '2026-01-20 08:00:00+00', 'Signed Up', 'anon2', 'i2', 's3'),
+  ('e6', '2026-02-10 12:00:00+00', '$pageview', 'user1', 'i1', 's4'),
+  ('e7', '2025-12-20 09:00:00+00', '$pageview', 'anon2', 'i2', 's5');
+
+statement ok
+CREATE SEMANTIC VIEW product_analytics
+  TABLES (
+    events     AS pa.main.events PRIMARY KEY (uuid) TIME ("timestamp"),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM pa.main.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS pa.analytics.identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)            REFERENCES overrides,
+    events (resolved_identity_uuid) REFERENCES identities)
+  FACTS (
+    PRIVATE events.resolved_identity_uuid AS COALESCE(overrides.identity_uuid, events.identity_uuid))
+  DIMENSIONS (
+    events.distinct_id          AS events.distinct_id,
+    events.identity_uuid        AS events.identity_uuid,
+    events.utc_hour             AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    identities.uuid             AS identities.uuid,
+    identities.is_identified    AS identities.is_identified,
+    identities.first_event_at   AS identities.first_event_at,
+    identities.last_event_at    AS identities.last_event_at,
+    identities.visits           AS count(DISTINCT events.session_id))
+  METRICS (
+    events.event_count AS count(*),
+    events.visits      AS count(DISTINCT events.session_id),
+    events.people      AS count(DISTINCT identities.uuid));
+
+statement ok
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN pa
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
+     METRICS events.event_count, events.visits;
+
+# a zone-independent, incremental materialization: no time zone recorded, no reason to refuse
+query IIII
+SELECT usable, not_usable_reason, incremental, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL	true	NULL
+
+# the stored hours serve the People list, sparklines and people over time
+# the plan, in UTC
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people)');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	3	3
+i2	2026-01-06 11:00:00+00	2026-01-20 08:00:00+00	2	2
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	3	1
+i2	2	2
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	3	4
+i2	2026-01-06 11:00:00+00	2026-01-20 08:00:00+00	2	3
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+00	3
+i2	2026-01-06 00:00:00+00	1
+i2	2026-01-20 00:00:00+00	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+2026-02-10	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+# the days of the session's zone from the stored UTC hours
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	3	3
+i2	2026-01-06 12:00:00+01	2026-01-20 09:00:00+01	2	2
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	3	1
+i2	2	2
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	3	4
+i2	2026-01-06 12:00:00+01	2026-01-20 09:00:00+01	2	3
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+01	2
+i1	2026-01-06 00:00:00+01	1
+i2	2026-01-06 00:00:00+01	1
+i2	2026-01-20 00:00:00+01	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	2
+2026-01-20	1
+2026-02-10	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	2
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+# an identity merge appends an override: the events of anon2 now belong to i1, no refresh needed
+statement ok
+INSERT INTO pa.main.identity_distinct_id_overrides VALUES ('anon2', 'i1', 1);
+
+# the plan, in UTC
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people)');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	5	5
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	5	3
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	5	7
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+00	3
+i1	2026-01-06 00:00:00+00	1
+i1	2026-01-20 00:00:00+00	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+2026-02-10	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+# the days of the session's zone from the stored UTC hours
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	5	5
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	5	3
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	5	7
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+01	2
+i1	2026-01-06 00:00:00+01	2
+i1	2026-01-20 00:00:00+01	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+2026-02-10	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+# new events (a new person, a new session, a day edge in Paris, out of the range): the stored hours plus the inserted rows
+statement ok
+INSERT INTO pa.main.events VALUES ('e8', '2026-01-10 22:30:00+00', '$pageview', 'anon3', 'i3', 's6'), ('e9', '2026-01-10 23:15:00+00', '$pageview', 'anon2', 'i2', 's7'), ('e10', '2026-01-20 08:10:00+00', '$pageview', 'user1', 'i1', 's2'), ('e11', '2026-03-01 08:00:00+00', '$pageview', 'anon3', 'i3', 's8');
+
+query II
+SELECT usable, not_usable_reason ILIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	true
+
+# the plan, in UTC
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people)');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	7
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	5
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	9
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+00	3
+i1	2026-01-06 00:00:00+00	1
+i1	2026-01-10 00:00:00+00	1
+i1	2026-01-20 00:00:00+00	2
+i3	2026-01-10 00:00:00+00	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+# the days of the session's zone from the stored UTC hours
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	7
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	5
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	9
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+01	2
+i1	2026-01-06 00:00:00+01	2
+i1	2026-01-11 00:00:00+01	1
+i1	2026-01-20 00:00:00+01	2
+i3	2026-01-10 00:00:00+01	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+# a deleted event cannot be merged at query time: the sources are read
+statement ok
+DELETE FROM pa.main.events WHERE uuid = 'e3';
+
+query II
+SELECT usable, not_usable_reason ILIKE '%changed since its last refresh%' FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+false	true
+
+# the plan, in UTC
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people)');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	6
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	4
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	8
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+00	2
+i1	2026-01-06 00:00:00+00	1
+i1	2026-01-10 00:00:00+00	1
+i1	2026-01-20 00:00:00+00	2
+i3	2026-01-10 00:00:00+00	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+# the days of the session's zone from the stored UTC hours
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	6
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	4
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	8
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+01	2
+i1	2026-01-06 00:00:00+01	1
+i1	2026-01-11 00:00:00+01	1
+i1	2026-01-20 00:00:00+01	2
+i3	2026-01-10 00:00:00+01	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+# an incremental refresh restores the stored hours
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION identity_events_hourly INCREMENTAL;
+----
+Materialization identity_events_hourly refreshed (INCREMENTAL: 5 group(s) changed).
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL
+
+# the plan, in UTC
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people)');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	6
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	4
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 10:00:00+00	2026-01-05 23:30:00+00	6	8
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+00	2
+i1	2026-01-06 00:00:00+00	1
+i1	2026-01-10 00:00:00+00	1
+i1	2026-01-20 00:00:00+00	2
+i3	2026-01-10 00:00:00+00	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	2
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+# the days of the session's zone from the stored UTC hours
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+# people list in 30 days
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	6
+i3	NULL	NULL	2	1
+
+# people list in a range with partial hours
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits METRICS events.event_count WHERE events."timestamp" >= '2026-01-05 10:30+00' AND events."timestamp" < '2026-01-20 08:30+00') ORDER BY ALL;
+----
+i1	6	4
+i3	2	1
+
+# people list, all time
+query TTTTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count) ORDER BY ALL;
+----
+i1	2026-01-05 11:00:00+01	2026-01-06 00:30:00+01	6	8
+i3	NULL	NULL	2	2
+
+# sparklines: events per person per day in 30 days
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+i1	2026-01-05 00:00:00+01	2
+i1	2026-01-06 00:00:00+01	1
+i1	2026-01-11 00:00:00+01	1
+i1	2026-01-20 00:00:00+01	2
+i3	2026-01-10 00:00:00+01	1
+
+# people per day
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people) ORDER BY ALL;
+----
+2025-12-20	1
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+2026-02-10	1
+2026-03-01	1
+
+# people per day in 30 days
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS metric_time.day METRICS events.people WHERE events."timestamp" >= '2026-01-01' AND events."timestamp" < '2026-01-31') ORDER BY ALL;
+----
+2026-01-05	1
+2026-01-06	1
+2026-01-10	1
+2026-01-11	1
+2026-01-20	1
+
+# people per identified status
+query TT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people) ORDER BY ALL;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+# the same materialization served everything: still usable, incremental, zone-independent
+query IIII
+SELECT usable, not_usable_reason, incremental, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL	true	NULL

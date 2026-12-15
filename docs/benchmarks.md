@@ -276,3 +276,38 @@ python3 scripts/bench_materializations.py --dir /tmp/semantic_layer_materializat
 ```
 
 The script saves the generated SQL and raw CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.
+
+## Product analytics reads
+
+The recommended product analytics materialization (README, "Materializations"): `identity_events_hourly` stores the
+event count and the exact visits (a histogram of session ids) per `(distinct_id, identity_uuid, UTC hour)`. Data
+(`benchmark/semantic_layer/product_analytics.sql`, in a local DuckLake): 10,000,000 events over 90 days, 100,000
+identities, 200,000 distinct ids (every 20th merged into another identity), 1,000,000 sessions of about 10 events each
+within 30 minutes. The materialization holds 1,406,697 rows and took 0.83 s to build. The semantic view is the one of
+the README, with the identity resolved by a private fact.
+
+DuckDB v1.5.5 + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-15. Timings are medians of 5 runs
+per path (CLI `.timer`), alternating `SET semantic_view_materializations = false` and `true` and including parsing,
+binding and freshness checks; both paths returned the same rows, and `semantic_view_sql()` confirmed that only the
+second read the materialization.
+
+| Query | Rows | From sources (ms) | From materialization (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| People list, 30 days: `identities.uuid, first_event_at, last_event_at, visits` + `events.event_count` | 91,787 | 355 | 136 | 2.6x |
+| Sparkline, 30 daily buckets: `events.event_count, events.visits` | 30 | 62 | 61 | 1.0x |
+| People per Paris day, 90 days: `metric_time.day` + `events.people` | 91 | 217 | 54 | 4.0x |
+
+The gains are modest on this data and the sparkline gains nothing: DuckDB scans and aggregates the 10M local events in
+tens to hundreds of milliseconds, and the materialization still holds 1.4M rows (the sessions are short, so each
+makes one or two groups). The People list also merges the `identities.visits` histograms of every person from the
+stored rows. These are local measurements on one synthetic workload (not investigated further: the edge reads of
+the range, the histogram merge and the per-person subquery were not timed separately); a source slower to scan than
+local files, or more events per group, would favour the materialization more.
+
+```bash
+VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make
+python3 scripts/bench_product_analytics.py --dir /tmp/semantic_product_analytics --events 10000000 --runs 5
+```
+
+The script runs `product_analytics.sql` in `--dir` (`SV_PA_EVENTS` sets the number of events), then the three queries,
+and saves the generated script and CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.
