@@ -4,13 +4,18 @@
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_markers.hpp"
 #include "semantic_model.hpp"
+#include "semantic_time_zone.hpp"
 
 namespace duckdb {
 
@@ -197,6 +202,128 @@ unique_ptr<ParsedExpression> Infinity(bool negative) {
 	    Value::TIMESTAMPTZ(negative ? timestamp_tz_t::ninfinity() : timestamp_tz_t::infinity()));
 }
 
+//! Whether `expr` is `ts` (the session's zone, `zone` left empty) or timezone('<zone>', ts)
+bool IsZonedTimestamp(const ParsedExpression &expr, const ParsedExpression &ts, string &zone) {
+	if (expr.Equals(ts)) {
+		zone.clear();
+		return true;
+	}
+	auto zoned = PlainCall(expr, "timezone", 2);
+	if (!zoned || !Argument(*zoned, 1).Equals(ts)) {
+		return false;
+	}
+	zone = StringConstant(Argument(*zoned, 0));
+	return !zone.empty();
+}
+
+//! `expr` when it is CAST(<child> AS <type>) (not a TRY_CAST), `names` the spellings of the built-in type, else null
+optional_ptr<const CastExpression> PlainCast(const ParsedExpression &expr, std::initializer_list<const char *> names) {
+	if (expr.GetExpressionClass() != ExpressionClass::CAST) {
+		return nullptr;
+	}
+	auto &cast = expr.Cast<CastExpression>();
+	auto &type = cast.TargetType();
+	if (cast.IsTryCast() || !type.GetChildren().empty() || !type.GetSchema().empty() || !type.GetCatalog().empty()) {
+		return nullptr;
+	}
+	auto &name = type.GetTypeName().GetIdentifierName();
+	return std::any_of(names.begin(), names.end(),
+	                   [&](const char *candidate) { return StringUtil::CIEquals(name, candidate); })
+	           ? &cast
+	           : nullptr;
+}
+
+//! Whether `expr` is a bucket of `ts` coarser than an hour or of an hour (in the session's zone, `zone` left empty, or
+//! in a constant zone): date_trunc('<hour | day | week | month | quarter | year>', t), CAST(t AS DATE) or
+//! CAST(CAST(t AS TIMESTAMP) AS DATE), with t ts or timezone('<zone>', ts)
+bool IsCoarseBucket(const ParsedExpression &expr, const ParsedExpression &ts, string &zone) {
+	static const case_insensitive_set_t UNITS = {"hour", "day", "week", "month", "quarter", "year"};
+	auto trunc = PlainCall(expr, "date_trunc", 2);
+	if (trunc) {
+		return UNITS.count(StringConstant(Argument(*trunc, 0))) > 0 && IsZonedTimestamp(Argument(*trunc, 1), ts, zone);
+	}
+	auto day = PlainCast(expr, {"date"});
+	if (!day) {
+		return false;
+	}
+	auto timestamp = PlainCast(day->Child(), {"timestamp", "timestamp_us", "datetime"});
+	return IsZonedTimestamp(timestamp ? timestamp->Child() : day->Child(), ts, zone);
+}
+
+//! `expr` with `ts` replaced by `value`
+unique_ptr<ParsedExpression> Substitute(const ParsedExpression &expr, const ParsedExpression &ts,
+                                        const ParsedExpression &value) {
+	if (expr.Equals(ts)) {
+		return value.Copy();
+	}
+	auto result = expr.Copy();
+	ParsedExpressionIterator::EnumerateChildren(
+	    *result, [&](unique_ptr<ParsedExpression> &child) { child = Substitute(*child, ts, value); });
+	return result;
+}
+
+timestamp_t DefaultRangeStart() {
+	return Timestamp::FromDatetime(Date::FromDate(1970, 1, 1), dtime_t(0));
+}
+
+timestamp_t DefaultRangeEnd() {
+	return Timestamp::FromDatetime(Date::FromDate(2100, 1, 1), dtime_t(0));
+}
+
+//! The instant of constant `value` (as the comparison with the column casts it), or `otherwise` when it is NULL or
+//! infinite
+timestamp_t EvaluateInstant(ClientContext &context, const ParsedExpression &value, timestamp_t otherwise) {
+	auto binder = Binder::CreateBinder(context);
+	ConstantBinder constant_binder(*binder, context, "semantic view");
+	unique_ptr<ParsedExpression> instant = make_uniq<CastExpression>(LogicalType::TIMESTAMP_TZ, value.Copy());
+	auto bound = constant_binder.Bind(instant);
+	auto result = ExpressionExecutor::EvaluateScalar(context, *bound, true);
+	if (result.IsNull()) {
+		return otherwise;
+	}
+	timestamp_t instant_value(result.GetValueUnsafe<timestamp_tz_t>().value);
+	return Value::IsFinite(instant_value) ? instant_value : otherwise;
+}
+
+//! The checks of SemanticWholeOffsets, by (zone, from, to, unit)
+struct WholeOffsetsCache {
+	static constexpr idx_t MAX_ENTRIES = 1024;
+
+	mutex lock;
+	map<std::tuple<string, int64_t, int64_t, int64_t>, bool> checks;
+};
+
+WholeOffsetsCache &GetWholeOffsetsCache() {
+	static WholeOffsetsCache cache;
+	return cache;
+}
+
+//! Runs the check of SemanticWholeOffsets on a side connection set to `zone`
+bool CheckWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
+                       int64_t unit_seconds) {
+	auto instant = [](timestamp_t t, const char *step) {
+		return StringUtil::Format("to_timestamp(%lld) %s INTERVAL 1 day", Timestamp::GetEpochSeconds(t), step);
+	};
+	auto sql = StringUtil::Format(
+	    "SELECT coalesce(bool_and(date_part('timezone', t) %% %lld = 0), true) FROM (SELECT unnest(generate_series(%s, "
+	    "%s, INTERVAL 1 day)) AS t UNION ALL SELECT %s)",
+	    unit_seconds, instant(from, "-"), instant(to, "+"), instant(to, "+"));
+	try {
+		Connection connection(*context.db);
+		SemanticTimeSetting setting;
+		setting.time_zone = zone;
+		ApplyTimeSetting(connection, setting);
+		auto result = connection.Query(sql);
+		if (result->HasError()) {
+			return false;
+		}
+		auto value = result->Collection().GetValue(0, 0);
+		return !value.IsNull() && BooleanValue::Get(value);
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
 } // namespace
 
 unique_ptr<SemanticTimeBucket> RecognizeTimeBucket(const SemanticModel &model, const ParsedExpression &expanded,
@@ -321,6 +448,71 @@ bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range) {
 		}
 	}
 	return false;
+}
+
+bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
+                          int64_t unit_seconds) {
+	auto target = zone;
+	if (target.empty()) {
+		// without ICU, every value is computed in UTC
+		target = GetSessionTimeSetting(context).time_zone;
+		if (target.empty()) {
+			return true;
+		}
+	}
+	if (!Value::IsFinite(from) || !Value::IsFinite(to)) {
+		return false;
+	}
+	auto key = std::make_tuple(target, from.value, to.value, unit_seconds);
+	auto &cache = GetWholeOffsetsCache();
+	{
+		lock_guard<mutex> guard(cache.lock);
+		auto entry = cache.checks.find(key);
+		if (entry != cache.checks.end()) {
+			return entry->second;
+		}
+	}
+	// not under the lock: the check runs a query
+	auto result = CheckWholeOffsets(context, target, from, to, unit_seconds);
+	lock_guard<mutex> guard(cache.lock);
+	if (cache.checks.size() >= WholeOffsetsCache::MAX_ENTRIES) {
+		cache.checks.clear();
+	}
+	cache.checks[key] = result;
+	return result;
+}
+
+void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range, timestamp_t &from,
+                       timestamp_t &to) {
+	from = DefaultRangeStart();
+	to = DefaultRangeEnd();
+	if (!range) {
+		return;
+	}
+	try {
+		auto lower = range->lower ? EvaluateInstant(context, *range->lower->value, from) : from;
+		auto upper = range->upper ? EvaluateInstant(context, *range->upper->value, to) : to;
+		from = lower;
+		to = upper;
+	} catch (std::exception &) {
+		// a bound that cannot be evaluated when planning (a parameter): the defaults
+	}
+}
+
+unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const SemanticModel &model,
+                                           const ParsedExpression &expanded, const SemanticTimeBucket &bucket,
+                                           unique_ptr<ParsedExpression> bucket_value, timestamp_t from,
+                                           timestamp_t to) {
+	// coarsened only from UTC buckets of a minute or an hour
+	if (!StringUtil::CIEquals(bucket.zone, "UTC") || UnitRank(bucket.unit) > UnitRank("hour")) {
+		return nullptr;
+	}
+	string zone;
+	if (!IsCoarseBucket(expanded, *bucket.ts, zone) ||
+	    !SemanticWholeOffsets(context, zone, from, to, bucket.unit == "minute" ? 60 : 3600)) {
+		return nullptr;
+	}
+	return Substitute(expanded, *bucket.ts, *BucketStart(bucket, std::move(bucket_value)));
 }
 
 unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_ptr<ParsedExpression> ts,

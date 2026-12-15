@@ -28,6 +28,7 @@
 #include "semantic_materialization.hpp"
 #include "semantic_materialization_internal.hpp"
 #include "semantic_time_buckets.hpp"
+#include "semantic_time_spine.hpp"
 
 namespace duckdb {
 
@@ -98,6 +99,50 @@ SemanticStoredDimensions StoredDimensions(const SemanticModel &model, const Sema
 	return std::move(result);
 }
 
+//! A stored time bucket of a block's rows, with the instants the query reads of its column (CoarsenBucket)
+struct StoredTimeBucket {
+	unique_ptr<SemanticTimeBucket> bucket;
+	timestamp_t from;
+	timestamp_t to;
+};
+
+//! The stored UTC buckets of a minute or an hour, from which coarser buckets of other zones are computed, with the
+//! range `where` puts on their column (the defaults of EvaluateTimeRange without one)
+vector<StoredTimeBucket> StoredTimeBuckets(ClientContext &context, const SemanticModel &model,
+                                           const vector<unique_ptr<ParsedExpression>> &stored,
+                                           optional_ptr<const ParsedExpression> where, const SemanticBlockKey &block) {
+	vector<unique_ptr<SemanticTimeBucket>> buckets;
+	for (idx_t d = 0; d < stored.size(); d++) {
+		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
+		if (bucket && StringUtil::CIEquals(bucket->zone, "UTC") && bucket->unit != "day") {
+			buckets.push_back(std::move(bucket));
+		}
+	}
+	unique_ptr<SemanticTimeRange> range;
+	if (where && !buckets.empty()) {
+		vector<const ParsedExpression *> conjuncts;
+		SplitConjuncts(*where, conjuncts);
+		vector<unique_ptr<ParsedExpression>> expanded;
+		for (auto *conjunct : conjuncts) {
+			expanded.push_back(ExpandMembers(model, *conjunct, block));
+		}
+		range = FindTimeRange(model, expanded, buckets);
+		// a volatile bound evaluated when planning may not be the query's
+		if (range && HasVolatileBound(context, *range)) {
+			range.reset();
+		}
+	}
+	timestamp_t from, to, default_from, default_to;
+	EvaluateTimeRange(context, range.get(), from, to);
+	EvaluateTimeRange(context, nullptr, default_from, default_to);
+	vector<StoredTimeBucket> result;
+	for (auto &bucket : buckets) {
+		bool ranged = range && bucket->ts->Equals(*range->bucket->ts);
+		result.push_back({std::move(bucket), ranged ? from : default_from, ranged ? to : default_to});
+	}
+	return result;
+}
+
 //! Copies `expr`, rewriting each child with `rewrite`; null when one cannot be rewritten
 template <class FUNC>
 unique_ptr<ParsedExpression> RewriteChildren(const ParsedExpression &expr, FUNC rewrite) {
@@ -121,13 +166,15 @@ unique_ptr<ParsedExpression> RewriteChildren(const ParsedExpression &expr, FUNC 
 //! The rows of a stored block as a query reads them: its dimension columns (<alias>.__sv_d<i>), and the logical tables
 //! joined back to them. A table is joined back through the first relationship on its path from the block's home table
 //! whose key the stored rows can compute: the expressions reading it are compiled in a join scope rooted at the
-//! referenced table, LEFT JOINed (many-to-one, so no stored row is repeated) on that key.
+//! referenced table, LEFT JOINed (many-to-one, so no stored row is repeated) on that key. Buckets of other zones
+//! coarser than a stored time bucket are computed from it (CoarsenBucket).
 class StoredBlockScope {
 public:
-	StoredBlockScope(const SemanticModel &model, SemanticStoredDimensions stored, const SemanticBlockKey &block,
-	                 string alias, SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases)
-	    : model(model), stored(std::move(stored)), block(block), alias(std::move(alias)), compiler(compiler),
-	      aliases(aliases) {
+	StoredBlockScope(ClientContext &context, const SemanticModel &model, SemanticStoredDimensions stored,
+	                 vector<StoredTimeBucket> buckets, const SemanticBlockKey &block, string alias,
+	                 SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases)
+	    : context(context), model(model), stored(std::move(stored)), buckets(std::move(buckets)), block(block),
+	      alias(std::move(alias)), compiler(compiler), aliases(aliases) {
 	}
 
 	//! Row-level `expr` (resolved) over the stored rows, or null when they cannot compute it. The stored dimensions
@@ -208,9 +255,22 @@ private:
 	}
 
 	//! `expr` over the stored dimensions (and, with `join`, the tables joined back), or null. `expanded` is `expr`
-	//! with its members expanded (ExpandMembers), compared with the stored dimensions node by node.
+	//! with its members expanded (ExpandMembers), compared with the stored dimensions node by node; a node they do not
+	//! compute may be a coarser bucket of a stored time bucket.
 	unique_ptr<ParsedExpression> RewriteNode(const ParsedExpression &expr, const ParsedExpression &expanded,
 	                                         bool join) {
+		auto result = RewriteStoredNode(expr, expanded, join);
+		if (!result) {
+			result = Coarsen(expanded);
+			if (result) {
+				result->SetAlias(expr.GetAlias());
+			}
+		}
+		return result;
+	}
+
+	unique_ptr<ParsedExpression> RewriteStoredNode(const ParsedExpression &expr, const ParsedExpression &expanded,
+	                                               bool join) {
 		for (idx_t d = 0; d < stored->size(); d++) {
 			if (expanded.Equals(*(*stored)[d])) {
 				return Dimension(d);
@@ -251,6 +311,43 @@ private:
 			result->SetAlias(expr.GetAlias());
 		}
 		return result;
+	}
+
+	//! `expanded` as a coarser bucket of a stored time bucket, or null. The time spine's day is that of the TIME of the
+	//! block's rows (the rows reading another TIME keep their member, see ExpandMembers).
+	unique_ptr<ParsedExpression> Coarsen(const ParsedExpression &expanded) {
+		if (buckets.empty()) {
+			return nullptr;
+		}
+		auto ref = SemanticMarkers::Classify(expanded);
+		unique_ptr<ParsedExpression> spine_day;
+		if (ref.Is(SemanticRefKind::COLUMN) && model.IsTimeSpine(ref.index)) {
+			spine_day = TimeSpineDay();
+			if (!spine_day) {
+				return nullptr;
+			}
+		}
+		for (auto &stored_bucket : buckets) {
+			auto result =
+			    CoarsenBucket(context, model, spine_day ? *spine_day : expanded, *stored_bucket.bucket,
+			                  Dimension(stored_bucket.bucket->dimension), stored_bucket.from, stored_bucket.to);
+			if (result) {
+				return result;
+			}
+		}
+		return nullptr;
+	}
+
+	//! The time spine's day of the block's rows, from the column of their TIME; null when they do not reach the spine
+	unique_ptr<ParsedExpression> TimeSpineDay() const {
+		if (model.IsTimeSpine(block.home) || !model.Reaches(block.home, model.time_spine.GetIndex())) {
+			return nullptr;
+		}
+		auto &rel = model.relationships[model.TimeEdge(block.home, block.using_relationships).relationship];
+		auto &table = model.tables[rel.from_table];
+		auto &column = rel.from_columns[0];
+		return SemanticTimeSpineDay(SemanticMarkers::Column(rel.from_table, column),
+		                            table.column_types[table.columns.at(column)]);
 	}
 
 	//! `expr`, a column or row-level member of `table`, compiled in the scope of `table` joined back; or null
@@ -345,8 +442,10 @@ private:
 		return result;
 	}
 
+	ClientContext &context;
 	const SemanticModel &model;
 	SemanticStoredDimensions stored;
+	vector<StoredTimeBucket> buckets;
 	SemanticBlockKey block;
 	string alias;
 	SemanticExpressionCompiler &compiler;
@@ -641,7 +740,10 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 	                 SemanticStoredDimensions stored) -> StoredRead {
 		// every aggregate of the block (stored, or a distinct count of stored dimensions), and the query's dimensions
 		// and filter computed from the stored rows
-		StoredRead result {make_uniq<StoredBlockScope>(model, stored, block, MATERIALIZATION_ALIAS, compiler, aliases),
+		// the range of the query bounds the offsets its coarser buckets are checked over
+		auto buckets = StoredTimeBuckets(context, model, *stored, request.where, block);
+		StoredRead result {make_uniq<StoredBlockScope>(context, model, stored, std::move(buckets), block,
+		                                               MATERIALIZATION_ALIAS, compiler, aliases),
 		                   make_uniq<SemanticMaterializedRead>()};
 		auto &scope = *result.scope;
 		auto &read = *result.read;
@@ -710,7 +812,9 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 			return {};
 		}
 		for (auto &alternative : keys) {
-			StoredRead result {make_uniq<StoredBlockScope>(model, stored, block, alias, compiler, aliases),
+			StoredRead result {make_uniq<StoredBlockScope>(context, model, stored,
+			                                               StoredTimeBuckets(context, model, *stored, nullptr, block),
+			                                               block, alias, compiler, aliases),
 			                   make_uniq<SemanticMaterializedRead>()};
 			vector<const ParsedExpression *> exprs;
 			for (auto &key : alternative) {

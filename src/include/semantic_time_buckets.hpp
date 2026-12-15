@@ -12,6 +12,10 @@
 // A range filter on ts (ts >= A AND ts < B, ...) is answered by the whole
 // buckets of the range, read from the stored rows, and the rows of its partial
 // buckets at the edges, read from the sources.
+// A coarser bucket of the session's zone or of a constant zone (date_trunc('day',
+// ts), CAST(ts AS DATE), ...) is computed from a stored UTC bucket of a minute or
+// an hour when every UTC offset of the zone over the query's range is a whole
+// number of the stored unit: it is constant on each stored bucket.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,6 +23,7 @@
 
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 
 namespace duckdb {
@@ -76,6 +81,27 @@ bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range);
 //!   start(h) >= C1 AND end(h) <= C2 AND P_lo(start(h)) AND P_hi(end(h) - INTERVAL 1 microsecond)
 unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value);
+//! Whether every UTC offset of `zone` (empty: the session's) at daily steps over [from - 1 day, to + 1 day], and at its
+//! ends, is a whole number of `unit_seconds`. Checked once per (zone, from, to, unit) on a side connection set to the
+//! zone; false when the check fails (an unknown zone).
+bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
+                          int64_t unit_seconds);
+
+//! The instants a query reads of a column: the values of the bounds of `range` (null: no range), the missing ones and
+//! those that cannot be evaluated being 1970-01-01 / 2100-01-01 UTC
+void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range, timestamp_t &from,
+                       timestamp_t &to);
+
+//! `expanded` (members expanded), a bucket Q(ts) of `bucket.ts` in the session's zone or in a constant zone z, over
+//! the stored rows: Q(start(bucket_value)), when it is constant on each stored bucket; or null. Q is
+//!   date_trunc('<hour | day | week | month | quarter | year>', t),
+//!   CAST(t AS DATE) or CAST(CAST(t AS TIMESTAMP) AS DATE)
+//! with t ts or timezone('<z>', ts). `bucket` must be a UTC bucket of a minute or an hour, and the offsets of the zone
+//! over [from, to] whole numbers of its unit (SemanticWholeOffsets).
+unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const SemanticModel &model,
+                                           const ParsedExpression &expanded, const SemanticTimeBucket &bucket,
+                                           unique_ptr<ParsedExpression> bucket_value, timestamp_t from, timestamp_t to);
+
 //! The finite rows of the range in the partial bucket at its start (ts < C1) or at its end (ts >= greatest(C1, C2)),
 //! `ts` being the column's value
 unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_ptr<ParsedExpression> ts,

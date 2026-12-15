@@ -826,6 +826,24 @@ prunes their files; both are rolled up together. The edges are read from the sou
 `MAX_STALENESS` they are fresher than the stored buckets. Buckets of other zones do not answer range filters: when
 clocks go back, a local hour spans two hours of instants.
 
+**Coarser buckets in other zones.** The same UTC buckets of a minute or an hour also answer coarser buckets of `ts` in
+the session's zone or in a constant zone: `date_trunc('<hour | day | week | month | quarter | year>', ts)`,
+`CAST(ts AS DATE)`, `metric_time.day`, `.week`, ... (for a table whose `TIME` is `ts`), and the same over
+`timezone('<zone>', ts)`, alone or inside other expressions, with or without a range filter. Each is computed from the
+start of the stored bucket, on which it is constant when every UTC offset of the zone over the query's range is a
+whole number of the stored unit: `Europe/Paris` days, DST included, are unions of UTC hours. The offsets are checked
+once per zone and range (daily, from the range's bounds evaluated when planning, else from 1970 to 2100). In a zone
+with other offsets over the range (`Asia/Kolkata` or `America/St_Johns` from UTC hours, `America/Caracas` before
+2016), the query reads the sources. Day buckets are not coarsened, nor buckets of other zones.
+
+```sql
+SET TimeZone = 'Europe/Paris';
+-- a 30-day sparkline per person, from events.utc_hour
+SELECT * FROM SEMANTIC_VIEW(product_analytics
+  DIMENSIONS events.identity_uuid, date_trunc('day', events."timestamp") METRICS events.event_count
+  WHERE events."timestamp" >= '2026-03-01' AND events."timestamp" < '2026-03-31');
+```
+
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
 
