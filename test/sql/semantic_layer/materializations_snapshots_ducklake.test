@@ -1,0 +1,220 @@
+# name: test/sql/semantic_layer/materializations_snapshots_ducklake.test
+# description: stored rows and the rows inserted since are read where the query's transaction sees them: stored tables stamped with their watermark, a transaction older than a refresh, compaction and inlined data of the sources
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/snapshots.ducklake' AS pa (DATA_PATH '{TEST_DIR}/snapshots_data', DATA_INLINING_ROW_LIMIT 0);
+
+statement ok
+CREATE TABLE pa.main.events (uuid VARCHAR, ts TIMESTAMP, distinct_id VARCHAR);
+
+statement ok
+INSERT INTO pa.main.events VALUES ('e1', '2026-01-01', 'd1'), ('e2', '2026-01-02', 'd2');
+
+statement ok
+CREATE SEMANTIC VIEW v
+  TABLES (events AS pa.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS events.distinct_id)
+  METRICS (events.event_count AS count(events.uuid), events.last_event_at AS max(events.ts));
+
+statement ok
+ALTER SEMANTIC VIEW v ADD MATERIALIZATION m IN pa AS DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at;
+
+# the stored tables record the definition and the watermark of their rows
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pa' AND comment LIKE 'semantic_layer materialization % at "pa"@%';
+----
+1
+
+statement ok
+INSERT INTO pa.main.events VALUES ('e3', '2026-01-03', 'd1');
+
+#
+# a transaction older than a refresh reads the stored rows at their stamp, which it sees, not at this instance's
+# watermark, and the inserted rows only when it sees them all
+#
+statement ok con1
+BEGIN
+
+query III con1
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	2	2026-01-03 00:00:00
+d2	1	2026-01-02 00:00:00
+
+query II con1
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	true
+
+statement ok con2
+INSERT INTO pa.main.events VALUES ('e4', '2026-01-04', 'd1'), ('e5', '2026-01-05', 'd1');
+
+statement ok con2
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+
+statement ok con2
+INSERT INTO pa.main.events VALUES ('e6', '2026-01-06', 'd2');
+
+query III con2
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	4	2026-01-05 00:00:00
+d2	2	2026-01-06 00:00:00
+
+query II con2
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	true
+
+# the latest snapshots are not visible to the older transaction: it reads the sources
+query III con1
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	2	2026-01-03 00:00:00
+d2	1	2026-01-02 00:00:00
+
+query II con1
+SELECT usable, not_usable_reason LIKE 'snapshot % of pa is not visible in this transaction' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	true
+
+statement ok con1
+COMMIT
+
+query III con1
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	4	2026-01-05 00:00:00
+d2	2	2026-01-06 00:00:00
+
+query II con1
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	true
+
+#
+# merging adjacent files changes no rows: the materialization stays usable with the inserted rows, read over the merged
+# files, and the next refresh is incremental
+#
+statement ok
+INSERT INTO pa.main.events VALUES ('e7', '2026-01-07', 'd2');
+
+statement ok
+CALL ducklake_merge_adjacent_files('pa');
+
+query I
+SELECT count(*) > 0 FROM ducklake_snapshots('pa') WHERE map_contains(changes, 'merge_adjacent');
+----
+true
+
+query II
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	true
+
+query III
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	4	2026-01-05 00:00:00
+d2	3	2026-01-07 00:00:00
+
+query I
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+----
+Materialization m refreshed (INCREMENTAL: 1 group(s) changed).
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	NULL
+
+#
+# rewriting files with deletions moves their rows: the change feeds return them deleted and inserted again, so the
+# sources are read until the next refresh
+#
+statement ok
+DELETE FROM pa.main.events WHERE uuid = 'e1';
+
+statement ok
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+
+statement ok
+CALL ducklake_rewrite_data_files('pa', 'events', delete_threshold => 0);
+
+query I
+SELECT count(*) > 0 FROM ducklake_snapshots('pa') WHERE map_contains(changes, 'rewrite_delete');
+----
+true
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	source pa.main.events changed since its last refresh
+
+query III
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	3	2026-01-05 00:00:00
+d2	3	2026-01-07 00:00:00
+
+statement ok
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+
+query III
+FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, events.last_event_at) ORDER BY 1;
+----
+d1	3	2026-01-05 00:00:00
+d2	3	2026-01-07 00:00:00
+
+#
+# flushing inlined rows to data files changes no rows either
+#
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/snapshots_inlined.ducklake' AS pb (DATA_PATH '{TEST_DIR}/snapshots_inlined_data', DATA_INLINING_ROW_LIMIT 10);
+
+statement ok
+CREATE TABLE pb.main.clicks (uuid VARCHAR, page VARCHAR);
+
+statement ok
+INSERT INTO pb.main.clicks VALUES ('c1', 'home');
+
+statement ok
+CREATE SEMANTIC VIEW w
+  TABLES (clicks AS pb.main.clicks PRIMARY KEY (uuid))
+  DIMENSIONS (clicks.page AS clicks.page)
+  METRICS (clicks.click_count AS count(clicks.uuid));
+
+statement ok
+ALTER SEMANTIC VIEW w ADD MATERIALIZATION m IN pb AS DIMENSIONS clicks.page METRICS clicks.click_count;
+
+statement ok
+INSERT INTO pb.main.clicks VALUES ('c2', 'home');
+
+statement ok
+CALL ducklake_flush_inlined_data('pb');
+
+statement ok
+INSERT INTO pb.main.clicks VALUES ('c3', 'pricing');
+
+query I
+SELECT count(*) > 0 FROM ducklake_snapshots('pb') WHERE map_contains(changes, 'flushed_inlined');
+----
+true
+
+query II
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into pb.main.clicks since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN w);
+----
+true	true
+
+query II
+FROM SEMANTIC_VIEW(w DIMENSIONS clicks.page METRICS clicks.click_count) ORDER BY 1;
+----
+home	2
+pricing	1

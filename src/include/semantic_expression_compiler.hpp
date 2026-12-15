@@ -2,7 +2,9 @@
 
 #include "semantic_analysis.hpp"
 #include "semantic_join_scope.hpp"
+#include "semantic_materialization_provider.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 
 namespace duckdb {
 
@@ -24,8 +26,11 @@ public:
 
 class SemanticExpressionCompiler {
 public:
-	SemanticExpressionCompiler(const SemanticModel &model, SemanticAnalyzer &analyzer)
-	    : model(model), analyzer(analyzer) {
+	//! `materializations`: those child aggregations of a query may be read from. Null (always read from the sources)
+	//! when compiling the queries of a materialization, which track the sources they read.
+	SemanticExpressionCompiler(const SemanticModel &model, SemanticAnalyzer &analyzer,
+	                           optional_ptr<SemanticMaterializationProvider> materializations = nullptr)
+	    : model(model), analyzer(analyzer), materializations(materializations) {
 	}
 	//! A row-level expression, evaluated per row of `scope`'s base in the row context of `context_table`
 	unique_ptr<ParsedExpression> Row(const ParsedExpression &expr, SemanticJoinScope &scope, idx_t context_table,
@@ -57,10 +62,37 @@ private:
 	unique_ptr<ParsedExpression> CompileRow(const ParsedExpression &expr, SemanticJoinScope &scope, idx_t context_table,
 	                                        const string &what, SemanticColumnMap &map);
 	void CheckNoMetricArgument(const FunctionExpression &aggregate, const string &what);
+	//! The last hop of a child aggregation, into the row of `context` its rows (of `source`) belong to
+	struct ChildHop {
+		idx_t source;
+		idx_t context;
+		const SemanticRelationship &rel;
+		bool reversed;
+
+		const vector<string> &ChildColumns() const {
+			return reversed ? rel.to_columns : rel.from_columns;
+		}
+		const vector<string> &ParentColumns() const {
+			return reversed ? rel.from_columns : rel.to_columns;
+		}
+		//! The key of the current row of `context`, in `outer`
+		vector<unique_ptr<ParsedExpression>> ParentKeys(SemanticJoinScope &outer) const;
+	};
+
 	unique_ptr<ParsedExpression> ChildAggregate(const SemanticAtom &atom, idx_t context, SemanticJoinScope &outer,
 	                                            const string &what);
+	//! SELECT <aggregate> of a child aggregation: over its rows read from the sources, recording them in the outer
+	//! scope's dependencies
+	unique_ptr<SelectNode> SourceChildAggregate(const SemanticAtom &atom, SemanticJoinScope &outer,
+	                                            const vector<SemanticEdge> &path, const ChildHop &hop,
+	                                            const string &what);
+	//! SELECT <aggregate> of a child aggregation read from a materialization, or null
+	unique_ptr<SelectNode> MaterializedChildAggregate(const SemanticAtom &atom, SemanticJoinScope &outer,
+	                                                  const ChildHop &hop);
+
 	const SemanticModel &model;
 	SemanticAnalyzer &analyzer;
+	optional_ptr<SemanticMaterializationProvider> materializations;
 };
 
 } // namespace duckdb

@@ -16,11 +16,13 @@
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_catalog_lookup.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_markers.hpp"
 #include "semantic_materialization_internal.hpp"
+#include "semantic_materialization_storage.hpp"
 
 namespace duckdb {
 
@@ -133,8 +135,11 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		for (auto table : block.tables) {
 			for (auto &edge : model.Path(block.home, table, block.using_relationships)) {
 				auto &rel = model.relationships[edge.relationship];
-				if (rel.asof_index != DConstants::INVALID_INDEX || rel.is_range) {
+				if (!rel.IsEquiJoin()) {
 					unsupported("relationship \"" + rel.name + "\" is an ASOF or range relationship");
+				}
+				if (rel.KeyedByMember()) {
+					unsupported("relationship \"" + rel.name + "\" is keyed by a dimension");
 				}
 			}
 		}
@@ -251,12 +256,138 @@ bool SemanticMaterializationSources::Covers(const map<string, idx_t> &watermark)
 	return true;
 }
 
+namespace {
+
+//! The row changes of a materialization's sources since its watermark, or why its stored rows are stale
+struct SourceChanges {
+	string stale_reason;
+	//! The current snapshot of each catalog
+	map<string, idx_t> current;
+	//! The sources with row changes (and no other changes)
+	map<idx_t, SemanticTableChanges> changed;
+};
+
+string SourceChangedReason(const SemanticSourceTable &source) {
+	return "source " + source.QualifiedName() + " changed since its last refresh";
+}
+
+//! Adopts a stamp newer than the one `state` knows (the stored tables were refreshed by another instance), unless a
+//! refresh here changed it meanwhile
+void AdoptStoredWatermark(SemanticMaterializationState &state, const map<string, idx_t> &known,
+                          const map<string, idx_t> &stamped) {
+	if (known.size() != stamped.size()) {
+		return;
+	}
+	for (auto &entry : known) {
+		auto other = stamped.find(entry.first);
+		if (other == stamped.end() || other->second < entry.second) {
+			return;
+		}
+	}
+	lock_guard<mutex> guard(state.lock);
+	if (state.stored_watermark == known) {
+		state.watermark = stamped;
+		state.stored_watermark = stamped;
+	}
+}
+
+SourceChanges CollectSourceChanges(ClientContext &context, const SemanticMaterializationSources &sources,
+                                   const map<string, idx_t> &watermark) {
+	SourceChanges result;
+	SemanticChangeTracker tracker(context);
+	map<string, SemanticCatalogChanges> catalogs;
+	for (auto &entry : watermark) {
+		auto changes = tracker.CatalogChanges(entry.first, entry.second);
+		result.current[entry.first] = changes.current;
+		if (changes.current == entry.second) {
+			continue;
+		}
+		if (!changes.available) {
+			result.stale_reason = "the changes since its snapshot are no longer available";
+			return result;
+		}
+		catalogs.emplace(entry.first, std::move(changes));
+	}
+	for (auto &entry : sources.by_table) {
+		auto &source = entry.second;
+		auto changes = catalogs.find(source.catalog);
+		if (changes == catalogs.end()) {
+			continue;
+		}
+		if (changes->second.SchemaChanged(source)) {
+			result.stale_reason = SourceChangedReason(source);
+			return result;
+		}
+		auto rows = changes->second.RowChanges(source);
+		if (rows.Any()) {
+			result.changed[entry.first] = rows;
+		}
+	}
+	return result;
+}
+
+//! Whether `context`'s transaction sees snapshot `snapshot` of the catalog of `source`: the snapshots committed after
+//! it started are not visible to it, and reading their changes fails
+bool SnapshotVisible(ClientContext &context, const SemanticSourceTable &source, idx_t snapshot) {
+	BoundAtClause at_clause(Identifier("version"), Value::UBIGINT(snapshot));
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, MakeQualifiedName(source.catalog, source.schema, source.table),
+	                       at_clause, QueryErrorContext());
+	try {
+		return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL) != nullptr;
+	} catch (InvalidInputException &) {
+		// DuckLake: "No snapshot found at version"
+		return false;
+	}
+}
+
+//! The blocks read with the rows inserted into their home table (SemanticMaterializationTail): those whose only
+//! changed source is their home table, which only had rows inserted, and whose states merge, when the stored rows
+//! are stamped (their watermark is known as this transaction sees them) and the inserted rows are visible to it.
+//! Empty, with `stale_reason`, when another block changed.
+map<idx_t, SemanticMaterializationTail> PlanTails(ClientContext &context,
+                                                  const SemanticMaterialization &materialization,
+                                                  const SemanticMaterializationSources &sources,
+                                                  const map<string, idx_t> &watermark, const SourceChanges &changes,
+                                                  bool stamped, string &stale_reason) {
+	map<idx_t, SemanticMaterializationTail> result;
+	for (idx_t b = 0; b < materialization.blocks.size(); b++) {
+		auto &block = materialization.blocks[b];
+		for (auto table : block.SourceTables()) {
+			auto entry = changes.changed.find(table);
+			if (entry == changes.changed.end()) {
+				continue;
+			}
+			auto &source = sources.by_table.at(table);
+			bool merges = stamped && table == block.home && !entry->second.deleted;
+			for (auto &atom : block.atoms) {
+				merges = merges && SemanticAggregateKindMerges(atom.kind);
+			}
+			if (!merges) {
+				stale_reason = SourceChangedReason(source);
+				return {};
+			}
+			auto current = changes.current.at(source.catalog);
+			if (!SnapshotVisible(context, source, current)) {
+				stale_reason =
+				    "snapshot " + to_string(current) + " of " + source.catalog + " is not visible in this transaction";
+				return {};
+			}
+			result[b] = SemanticMaterializationTail {source, watermark.at(source.catalog), current};
+		}
+	}
+	return result;
+}
+
+} // namespace
+
 SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, const SemanticModel &model,
                                                        const SemanticMaterialization &materialization) {
 	SemanticMaterializationStatus status;
 	auto &state = *materialization.state;
 	map<string, idx_t> watermark;
+	map<string, idx_t> stored_watermark;
 	timestamp_t verified_at;
+	SemanticStoredStamp stamp;
 	{
 		lock_guard<mutex> guard(state.lock);
 		if (!state.built) {
@@ -264,13 +395,25 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 			return status;
 		}
 		watermark = state.watermark;
+		stored_watermark = state.stored_watermark;
 		verified_at = state.verified_at;
 		// a table created by a refresh committed after this transaction started is not visible to it
-		for (auto &table : state.tables) {
-			if (!LookupCatalogEntry(context, CatalogType::TABLE_ENTRY, state.catalog, state.schema, table)) {
-				status.reason = "its table " + table + " is not visible in this transaction";
-				return status;
-			}
+		auto missing = ReadStoredStamp(context, state.catalog, state.schema, state.tables, stamp);
+		if (!missing.empty()) {
+			status.reason = "its table " + missing + " is not visible in this transaction";
+			return status;
+		}
+	}
+	if (stamp.Stamped()) {
+		if (stamp.fingerprint != materialization.fingerprint) {
+			status.reason = "its tables were built from another definition (refresh it)";
+			return status;
+		}
+		if (stamp.watermark != stored_watermark) {
+			// refreshed by another instance, or seen by a transaction older than the last refresh here: the stored
+			// rows are at their stamp
+			watermark = stamp.watermark;
+			AdoptStoredWatermark(state, stored_watermark, stamp.watermark);
 		}
 	}
 	string stale_reason;
@@ -278,37 +421,30 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 	if (!sources.Covers(watermark)) {
 		stale_reason = "its sources are not change-tracked (only DuckLake tables are), so its freshness is unknown";
 	} else {
-		SemanticChangeTracker tracker(context);
-		map<string, idx_t> current;
-		for (auto &entry : watermark) {
-			auto changes = tracker.CatalogChanges(entry.first, entry.second);
-			current[entry.first] = changes.current;
-			if (changes.current == entry.second) {
-				continue;
-			}
-			if (!changes.available) {
-				stale_reason = "the changes since its snapshot are no longer available";
-				break;
-			}
-			for (auto &source : sources.by_catalog.at(entry.first)) {
-				if (changes.SchemaChanged(source) || changes.RowChanges(source).Any()) {
-					stale_reason = "source " + source.catalog + "." + source.schema + "." + source.table +
-					               " changed since its last refresh";
-					break;
-				}
-			}
-			if (!stale_reason.empty()) {
-				break;
-			}
-		}
-		if (stale_reason.empty()) {
+		auto changes = CollectSourceChanges(context, sources, watermark);
+		stale_reason = changes.stale_reason;
+		if (stale_reason.empty() && changes.changed.empty()) {
 			// unchanged sources: the materialization is correct at the current snapshots too
 			lock_guard<mutex> guard(state.lock);
 			if (state.watermark == watermark) {
-				state.watermark = current;
+				state.watermark = changes.current;
 				state.verified_at = Timestamp::GetCurrentTimestamp();
 			}
 			status.usable = true;
+			return status;
+		}
+		if (stale_reason.empty()) {
+			// rows were inserted: blocks whose states merge are read with them
+			status.tails =
+			    PlanTails(context, materialization, sources, watermark, changes, stamp.Stamped(), stale_reason);
+		}
+		if (stale_reason.empty()) {
+			vector<string> tables;
+			for (auto &tail : status.tails) {
+				tables.push_back(tail.second.source.QualifiedName() + " since snapshot " + to_string(tail.second.from));
+			}
+			status.usable = true;
+			status.reason = "reads the rows inserted into " + StringUtil::Join(tables, ", ");
 			return status;
 		}
 	}
@@ -323,208 +459,6 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 	}
 	status.reason = stale_reason;
 	return status;
-}
-
-//===--------------------------------------------------------------------===//
-// Query substitution
-//===--------------------------------------------------------------------===//
-static constexpr const char *MATERIALIZATION_ALIAS = "__sv_mat";
-
-//! Whether row-level `expr` reads the time spine
-static bool ReadsTimeSpine(const SemanticModel &model, const ParsedExpression &expr) {
-	auto ref = SemanticMarkers::Classify(expr);
-	if (ref.Is(SemanticRefKind::COLUMN)) {
-		return model.IsTimeSpine(ref.index);
-	}
-	if (ref.Is(SemanticRefKind::MEMBER)) {
-		auto &member = model.members[ref.index];
-		return model.IsTimeSpine(member.table) || ReadsTimeSpine(model, *member.resolved);
-	}
-	bool found = false;
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { found = found || ReadsTimeSpine(model, child); });
-	return found;
-}
-
-//! Whether the rows of `table` reach the time spine through the same TIME as the rows of `block`
-static bool SharesBlockTime(const SemanticModel &model, idx_t table, const SemanticBlockKey &block) {
-	if (!model.Reaches(block.home, model.time_spine.GetIndex())) {
-		return false;
-	}
-	auto own = model.TimeEdge(table);
-	auto rows = model.TimeEdge(block.home, block.using_relationships);
-	return own.relationship == rows.relationship && own.reversed == rows.reversed;
-}
-
-//! `expr` with its row-level members replaced by their definitions, so that a dimension computed from stored ones
-//! (o.yr AS YEAR(metric_time.day), metric_time.month) is recognized. A member reading another TIME than the rows of
-//! `block` (SemanticModel::TimeReader) stays a member.
-static unique_ptr<ParsedExpression> ExpandMembers(const SemanticModel &model, const ParsedExpression &expr,
-                                                  const SemanticBlockKey &block) {
-	auto ref = SemanticMarkers::Classify(expr);
-	if (ref.Is(SemanticRefKind::MEMBER)) {
-		auto &member = model.members[ref.index];
-		if (!member.IsRowLevel() || (!model.IsTimeSpine(member.table) && ReadsTimeSpine(model, *member.resolved) &&
-		                             !SharesBlockTime(model, member.table, block))) {
-			return expr.Copy();
-		}
-		auto result = ExpandMembers(model, *member.resolved, block);
-		result->SetAlias(expr.GetAlias());
-		return result;
-	}
-	if (!ref.Is(SemanticRefKind::NONE) || expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-		return expr.Copy();
-	}
-	auto result = expr.Copy();
-	ParsedExpressionIterator::EnumerateChildren(
-	    *result, [&](unique_ptr<ParsedExpression> &child) { child = ExpandMembers(model, *child, block); });
-	return result;
-}
-
-//! `expr` (with expanded members) over the stored dimensions (expanded), or null when it reads anything else
-static unique_ptr<ParsedExpression> RewriteOverDimensions(const ParsedExpression &expr,
-                                                          const vector<unique_ptr<ParsedExpression>> &stored) {
-	for (idx_t d = 0; d < stored.size(); d++) {
-		if (expr.Equals(*stored[d])) {
-			return ColumnRef(SemanticDimensionColumn(d), MATERIALIZATION_ALIAS);
-		}
-	}
-	if (!SemanticMarkers::Classify(expr).Is(SemanticRefKind::NONE) ||
-	    expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-		return nullptr;
-	}
-	auto result = expr.Copy();
-	bool failed = false;
-	ParsedExpressionIterator::EnumerateChildren(*result, [&](unique_ptr<ParsedExpression> &child) {
-		if (failed) {
-			return;
-		}
-		auto rewritten = RewriteOverDimensions(*child, stored);
-		if (!rewritten) {
-			failed = true;
-			return;
-		}
-		rewritten->SetAlias(child->GetAlias());
-		child = std::move(rewritten);
-	});
-	return failed ? nullptr : std::move(result);
-}
-
-SemanticMaterializationMatcher::SemanticMaterializationMatcher(ClientContext &context, const SemanticModel &model)
-    : context(context), model(model), enabled(true) {
-	Value setting;
-	if (context.TryGetCurrentSetting(SEMANTIC_VIEW_MATERIALIZATIONS_SETTING, setting) && !setting.IsNull()) {
-		enabled = BooleanValue::Get(setting);
-	}
-}
-
-bool SemanticMaterializationMatcher::IsUsable(const SemanticMaterialization &materialization) {
-	auto entry = usable_cache.find(&materialization);
-	if (entry != usable_cache.end()) {
-		return entry->second;
-	}
-	auto usable = GetMaterializationStatus(context, model, materialization).usable;
-	usable_cache[&materialization] = usable;
-	return usable;
-}
-
-unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(
-    const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
-    const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where) {
-	if (!enabled || block.non_additive_member != DConstants::INVALID_INDEX ||
-	    block.cumulative != DConstants::INVALID_INDEX) {
-		return nullptr;
-	}
-	// the coarsest usable materialization first: it has the fewest groups to aggregate
-	vector<shared_ptr<SemanticMaterialization>> candidates(model.materializations.begin(),
-	                                                       model.materializations.end());
-	std::stable_sort(candidates.begin(), candidates.end(),
-	                 [](const shared_ptr<SemanticMaterialization> &a, const shared_ptr<SemanticMaterialization> &b) {
-		                 return a->dimension_count < b->dimension_count;
-	                 });
-	vector<unique_ptr<ParsedExpression>> expanded_dimensions;
-	for (auto *dimension : dimensions) {
-		expanded_dimensions.push_back(ExpandMembers(model, *dimension, block));
-	}
-	auto expanded_where = where ? ExpandMembers(model, *where, block) : nullptr;
-	for (auto &materialization : candidates) {
-		vector<unique_ptr<ParsedExpression>> stored_dimensions;
-		for (idx_t d = 0; d < materialization->dimension_count; d++) {
-			stored_dimensions.push_back(ExpandMembers(model, *materialization->spec.items[d].resolved, block));
-		}
-		for (idx_t b = 0; b < materialization->blocks.size(); b++) {
-			auto &stored = materialization->blocks[b];
-			if (stored.home != block.home || stored.using_relationships != block.using_relationships) {
-				continue;
-			}
-			// every aggregate of the query block must be stored
-			vector<const SemanticMaterializedAtom *> mapped;
-			for (auto a : atoms) {
-				auto &atom = all_atoms[a];
-				optional_ptr<const SemanticMaterializedAtom> found;
-				for (auto &candidate : stored.atoms) {
-					if (candidate.atom.Equals(atom)) {
-						found = &candidate;
-						break;
-					}
-				}
-				if (!found) {
-					break;
-				}
-				mapped.push_back(found.get());
-			}
-			if (mapped.size() != atoms.size()) {
-				continue;
-			}
-			// the query's dimensions and filter must be computable from the stored dimensions
-			auto read = make_uniq<SemanticMaterializedRead>();
-			set<idx_t> grouped;
-			bool computable = true;
-			for (auto &dimension : expanded_dimensions) {
-				auto rewritten = RewriteOverDimensions(*dimension, stored_dimensions);
-				if (!rewritten) {
-					computable = false;
-					break;
-				}
-				for (idx_t d = 0; d < materialization->dimension_count; d++) {
-					if (rewritten->Equals(*ColumnRef(SemanticDimensionColumn(d), MATERIALIZATION_ALIAS))) {
-						grouped.insert(d);
-					}
-				}
-				read->dimensions.push_back(std::move(rewritten));
-			}
-			if (computable && expanded_where) {
-				read->where = RewriteOverDimensions(*expanded_where, stored_dimensions);
-				computable = read->where != nullptr;
-			}
-			if (!computable) {
-				continue;
-			}
-			// grouping by fewer dimensions than stored rolls the stored groups up
-			bool rollup = grouped.size() != materialization->dimension_count;
-			bool rollup_possible = true;
-			for (auto *atom : mapped) {
-				rollup_possible = rollup_possible && atom->kind != SemanticAggregateKind::OPAQUE;
-			}
-			if ((rollup && !rollup_possible) || !IsUsable(*materialization)) {
-				continue;
-			}
-			auto table = make_uniq<BaseTableRef>();
-			{
-				lock_guard<mutex> guard(materialization->state->lock);
-				auto &state = *materialization->state;
-				table->SetQualifiedName(MakeQualifiedName(state.catalog, state.schema, state.tables[b]));
-			}
-			table->alias = MATERIALIZATION_ALIAS;
-			read->table = std::move(table);
-			for (auto *atom : mapped) {
-				read->aggregates.push_back(SemanticRollupExpression(*atom, MATERIALIZATION_ALIAS));
-			}
-			used = true;
-			return read;
-		}
-	}
-	return nullptr;
 }
 
 } // namespace duckdb

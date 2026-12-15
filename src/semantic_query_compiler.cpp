@@ -521,12 +521,14 @@ private:
 			return BuildCumulativeBlock(block, tag);
 		}
 		if (options.materializations) {
-			vector<const ParsedExpression *> dimension_exprs;
-			for (auto *dimension : dimensions) {
-				dimension_exprs.push_back(dimension->resolved.get());
+			SemanticBlockRequest request {block.key, {}, {}, spec.where.get()};
+			for (auto a : block.atoms) {
+				request.atoms.push_back(&atoms[a]);
 			}
-			auto read =
-			    options.materializations->Find(block.key, block.atoms, atoms, dimension_exprs, spec.where.get());
+			for (auto *dimension : dimensions) {
+				request.dimensions.push_back(dimension->resolved.get());
+			}
+			auto read = options.materializations->Find(request, compiler, aliases);
 			if (read) {
 				return BuildMaterializedBlock(block, tag, *read);
 			}
@@ -838,7 +840,7 @@ unique_ptr<SelectStatement> SemanticQueryCompiler::Compile(const SemanticQuerySp
 	set<idx_t> row_tables;
 	SplitItems(spec, dimensions, facts, metrics, row_tables);
 	SemanticAliasGenerator aliases;
-	SemanticExpressionCompiler compiler(model, analyzer);
+	SemanticExpressionCompiler compiler(model, analyzer, options.materializations);
 	if (!metrics.empty()) {
 		return MetricQueryCompiler(model, analyzer, compiler, aliases, spec, dimensions, metrics, options).Compile();
 	}

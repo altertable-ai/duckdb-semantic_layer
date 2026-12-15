@@ -7,6 +7,9 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/to_string.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
+#include "semantic_catalog_lookup.hpp"
 #include "semantic_definition_exception.hpp"
 #include "semantic_lowering.hpp"
 
@@ -61,7 +64,108 @@ vector<Value> MetadataKey(const SemanticQualifiedName &view, const string &name)
 	return {Value(view.catalog), Value(view.schema), Value(view.name), Value(name)};
 }
 
+constexpr const char *STAMP_PREFIX = "semantic_layer materialization ";
+constexpr const char *STAMP_WATERMARK = " at ";
+
+//! `semantic_layer materialization <fingerprint> at "<catalog>"@<snapshot>, ...` (catalogs quoted as identifiers)
+string StampComment(const string &fingerprint, const map<string, idx_t> &watermark) {
+	vector<string> snapshots;
+	for (auto &entry : watermark) {
+		snapshots.push_back(KeywordHelper::WriteQuoted(entry.first, '"') + "@" + to_string(entry.second));
+	}
+	return STAMP_PREFIX + fingerprint + STAMP_WATERMARK + StringUtil::Join(snapshots, ", ");
+}
+
+//! Parses a comment written by StampComment; false for any other comment
+bool ParseStamp(const string &comment, SemanticStoredStamp &stamp) {
+	if (!StringUtil::StartsWith(comment, STAMP_PREFIX)) {
+		return false;
+	}
+	idx_t pos = strlen(STAMP_PREFIX);
+	auto end = comment.find(STAMP_WATERMARK, pos);
+	if (end == string::npos || end == pos) {
+		return false;
+	}
+	SemanticStoredStamp result;
+	result.fingerprint = comment.substr(pos, end - pos);
+	pos = end + strlen(STAMP_WATERMARK);
+	while (pos < comment.size()) {
+		if (!result.watermark.empty()) {
+			if (comment.compare(pos, 2, ", ") != 0) {
+				return false;
+			}
+			pos += 2;
+		}
+		if (pos >= comment.size() || comment[pos] != '"') {
+			return false;
+		}
+		string catalog;
+		for (pos++;; pos++) {
+			if (pos >= comment.size()) {
+				return false;
+			}
+			if (comment[pos] == '"') {
+				if (pos + 1 < comment.size() && comment[pos + 1] == '"') {
+					pos++;
+				} else {
+					break;
+				}
+			}
+			catalog += comment[pos];
+		}
+		pos++;
+		if (pos >= comment.size() || comment[pos] != '@') {
+			return false;
+		}
+		auto digits = ++pos;
+		while (pos < comment.size() && StringUtil::CharacterIsDigit(comment[pos])) {
+			pos++;
+		}
+		if (pos == digits || pos - digits > 19) {
+			return false;
+		}
+		result.watermark[catalog] = std::stoull(comment.substr(digits, pos - digits));
+	}
+	stamp = std::move(result);
+	return true;
+}
+
 } // namespace
+
+void StampMaterializationTables(Connection &connection, const SemanticMaterialization &materialization,
+                                const map<string, idx_t> &watermark) {
+	auto comment = SQLString::ToString(StampComment(materialization.fingerprint, watermark));
+	for (idx_t b = 0; b < materialization.blocks.size(); b++) {
+		RunStorageSQL(connection, "COMMENT ON TABLE " + materialization.TableName(b) + " IS " + comment);
+	}
+}
+
+string ReadStoredStamp(ClientContext &context, const string &catalog, const string &schema,
+                       const vector<string> &tables, SemanticStoredStamp &stamp) {
+	stamp = SemanticStoredStamp();
+	bool stamped = true;
+	for (idx_t t = 0; t < tables.size(); t++) {
+		auto entry = LookupCatalogEntry(context, CatalogType::TABLE_ENTRY, catalog, schema, tables[t]);
+		if (!entry) {
+			stamp = SemanticStoredStamp();
+			return tables[t];
+		}
+		SemanticStoredStamp table_stamp;
+		if (entry->comment.IsNull() || !ParseStamp(entry->comment.ToString(), table_stamp)) {
+			// written before stamps were recorded
+			stamped = false;
+		} else if (t == 0) {
+			stamp = std::move(table_stamp);
+		} else if (table_stamp.fingerprint != stamp.fingerprint || table_stamp.watermark != stamp.watermark) {
+			// the tables are stamped in one transaction: their comments were changed by hand
+			stamped = false;
+		}
+	}
+	if (!stamped) {
+		stamp = SemanticStoredStamp();
+	}
+	return string();
+}
 
 //! Writes the whole metadata row of a materialization (in the transaction that built it)
 void WriteMetadata(Connection &connection, const SemanticModel &model, const SemanticMaterialization &materialization,
@@ -97,6 +201,7 @@ void WriteMetadata(Connection &connection, const SemanticModel &model, const Sem
 	values.emplace_back(detail);
 	RunPrepared(connection, "INSERT INTO " + table + " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
 	            values);
+	StampMaterializationTables(connection, materialization, watermark);
 }
 
 //! Updates the watermark and refresh outcome of a materialization's metadata row (after an incremental refresh)
@@ -121,6 +226,7 @@ void UpdateMetadata(Connection &connection, const SemanticMaterialization &mater
 	                "last_refresh_detail = $9 WHERE " +
 	                METADATA_KEY,
 	            values);
+	StampMaterializationTables(connection, materialization, watermark);
 }
 
 bool HasMetadata(ClientContext &context, const string &catalog_name) {
@@ -281,6 +387,7 @@ bool ReattachStoredMaterialization(SemanticMaterialization &materialization,
 	    record.fingerprint == materialization.fingerprint && entry.tables.size() == materialization.blocks.size();
 	if (state.built) {
 		state.watermark = record.watermark;
+		state.stored_watermark = record.watermark;
 		state.verified_at = record.verified_at;
 		state.last_refresh = record.last_refresh;
 		state.last_refresh_detail = record.last_refresh_detail;

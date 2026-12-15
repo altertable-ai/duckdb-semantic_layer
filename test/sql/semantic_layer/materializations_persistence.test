@@ -133,12 +133,13 @@ CREATE SEMANTIC VIEW shop
   DIMENSIONS (c.segment AS segment)
   METRICS (o.revenue AS SUM(amount), o.order_count AS COUNT(*));
 
-query IIIII
-SELECT name, storage, last_refresh, last_refresh_detail, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) ORDER BY name;
+# lake_copy and local_copy missed an insert into their home table: they are read with the inserted rows
+query IIIIII
+SELECT name, storage, last_refresh, last_refresh_detail, usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) ORDER BY name;
 ----
-lake_copy	lake.__semantic_materializations	FULL	initial build	false
-local_copy	materializations_persistence.__semantic_materializations	FULL	initial build	false
-totals	lake.analytics	INCREMENTAL	1 group(s) changed	true
+lake_copy	lake.__semantic_materializations	FULL	initial build	true	reads the rows inserted into lake.main.orders since snapshot 4
+local_copy	materializations_persistence.__semantic_materializations	FULL	initial build	true	reads the rows inserted into lake.main.orders since snapshot 4
+totals	lake.analytics	INCREMENTAL	1 group(s) changed	true	NULL
 
 # reads come from the reattached tables
 query I

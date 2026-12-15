@@ -35,6 +35,10 @@ vector<unique_ptr<ParsedExpression>> SemanticStateExpressions(const SemanticMate
                                                               const FunctionExpression &compiled);
 //! The aggregate computing `atom` from its state columns in table `alias` (rolled up over the grouped rows)
 unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterializedAtom &atom, const string &alias);
+//! The value of `atom` over the stored rows of one group, or of none (a child aggregation of a row without child rows,
+//! which must give the aggregate over no rows: 0 for a count). Null when that value is not known (an opaque aggregate
+//! that is neither a count nor NULL over no rows).
+unique_ptr<ParsedExpression> SemanticGroupValueExpression(const SemanticMaterializedAtom &atom, const string &alias);
 //! One current classification of every logical source read by a materialization.
 struct SemanticMaterializationSources {
 	SemanticMaterializationSources(ClientContext &context, const SemanticModel &model,
