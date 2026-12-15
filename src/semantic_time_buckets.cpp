@@ -460,8 +460,28 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 		conditions.push_back(Satisfies(*range.lower, BucketStart(bucket, bucket_value->Copy())));
 	}
 	if (range.upper) {
-		conditions.push_back(Satisfies(
-		    *range.upper, Binary("-", BucketEnd(bucket, std::move(bucket_value)), UnitInterval("microsecond"))));
+		conditions.push_back(
+		    Satisfies(*range.upper, Binary("-", BucketEnd(bucket, bucket_value->Copy()), UnitInterval("microsecond"))));
+	}
+	// the same bounds on the bucket column itself, compared with constants, so that they are pushed into its scan: in
+	// UTC, h >= timezone(zone, C1) and h + 1 <unit> <= timezone(zone, C2); in another zone, a day wider (an offset
+	// change is less than a day), which the conditions above narrow down
+	bool utc = StringUtil::CIEquals(bucket.zone, "UTC");
+	if (range.lower) {
+		auto first = InZone(bucket, WholeBucketsStart(range));
+		if (!utc) {
+			first = Binary("-", std::move(first), UnitInterval("day"));
+		}
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, bucket_value->Copy(), std::move(first)));
+	}
+	if (range.upper) {
+		auto last = Binary("-", InZone(bucket, WholeBucketsEnd(range)), UnitInterval(bucket.unit));
+		if (!utc) {
+			last = Binary("+", std::move(last), UnitInterval("day"));
+		}
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(bucket_value), std::move(last)));
 	}
 	return AndAll(std::move(conditions));
 }

@@ -58,6 +58,12 @@ SELECT sql ILIKE '%tr__hourly%', len(sql) - len(replace(sql, 'pa.main.events AS'
 ----
 true	true
 
+# the whole hours are filtered in the scan of the stored rows (DuckLake prunes their files)
+query II
+EXPLAIN (FORMAT json) SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00');
+----
+physical_plan	<REGEX>:.*"Filters": "\(\(__sv_d1 >= '2026-01-02 11:00:00'::TIMESTAMP\) AND \(__sv_d1 <= '2026-03-29 21:00:00'::TIMESTAMP\)\)".*
+
 loop setting 0 2
 
 statement ok
@@ -93,6 +99,11 @@ query III
 SELECT sql ILIKE '%tr__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
 ----
 true	true	true
+
+query II
+EXPLAIN (FORMAT json) SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00');
+----
+physical_plan	<REGEX>:.*"Filters": "\(\(__sv_d1 >= '2026-01-02 11:00:00'::TIMESTAMP\) AND \(__sv_d1 <= '2026-03-29 21:00:00'::TIMESTAMP\)\)".*
 
 loop setting 0 2
 

@@ -80,6 +80,7 @@ unique_ptr<ParsedExpression> WholeBucketsEnd(const SemanticTimeRange &range);
 bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range);
 //! Whether the bucket `bucket_value` is a whole bucket of the range:
 //!   start(h) >= C1 AND end(h) <= C2 AND P_lo(start(h)) AND P_hi(end(h) - INTERVAL 1 microsecond)
+//! and, pushed into the scan of the stored rows, the same bounds on `bucket_value` compared with constants
 unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value);
 //! Whether the buckets of `unit_seconds` of UTC instants have one UTC offset of `zone` (empty: the session's) each, a
