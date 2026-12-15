@@ -133,7 +133,7 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		for (auto table : block.tables) {
 			for (auto &edge : model.Path(block.home, table, block.using_relationships)) {
 				auto &rel = model.relationships[edge.relationship];
-				if (rel.asof_index != DConstants::INVALID_INDEX || rel.is_range) {
+				if (!rel.IsEquiJoin()) {
 					unsupported("relationship \"" + rel.name + "\" is an ASOF or range relationship");
 				}
 				if (rel.KeyedByMember()) {
@@ -254,6 +254,89 @@ bool SemanticMaterializationSources::Covers(const map<string, idx_t> &watermark)
 	return true;
 }
 
+namespace {
+
+//! The row changes of a materialization's sources since its watermark, or why its stored rows are stale
+struct SourceChanges {
+	string stale_reason;
+	//! The current snapshot of each catalog
+	map<string, idx_t> current;
+	//! The sources with row changes (and no other changes)
+	map<idx_t, SemanticTableChanges> changed;
+};
+
+string SourceChangedReason(const SemanticSourceTable &source) {
+	return "source " + source.QualifiedName() + " changed since its last refresh";
+}
+
+SourceChanges CollectSourceChanges(ClientContext &context, const SemanticMaterializationSources &sources,
+                                   const map<string, idx_t> &watermark) {
+	SourceChanges result;
+	SemanticChangeTracker tracker(context);
+	map<string, SemanticCatalogChanges> catalogs;
+	for (auto &entry : watermark) {
+		auto changes = tracker.CatalogChanges(entry.first, entry.second);
+		result.current[entry.first] = changes.current;
+		if (changes.current == entry.second) {
+			continue;
+		}
+		if (!changes.available) {
+			result.stale_reason = "the changes since its snapshot are no longer available";
+			return result;
+		}
+		catalogs.emplace(entry.first, std::move(changes));
+	}
+	for (auto &entry : sources.by_table) {
+		auto &source = entry.second;
+		auto changes = catalogs.find(source.catalog);
+		if (changes == catalogs.end()) {
+			continue;
+		}
+		if (changes->second.SchemaChanged(source)) {
+			result.stale_reason = SourceChangedReason(source);
+			return result;
+		}
+		auto rows = changes->second.RowChanges(source);
+		if (rows.Any()) {
+			result.changed[entry.first] = rows;
+		}
+	}
+	return result;
+}
+
+//! The blocks read with the rows inserted into their home table (SemanticMaterializationTail): those whose only
+//! changed source is their home table, which only had rows inserted, and whose states merge. Empty, with
+//! `stale_reason`, when another block changed.
+map<idx_t, SemanticMaterializationTail> PlanTails(const SemanticMaterialization &materialization,
+                                                  const SemanticMaterializationSources &sources,
+                                                  const map<string, idx_t> &watermark, const SourceChanges &changes,
+                                                  string &stale_reason) {
+	map<idx_t, SemanticMaterializationTail> result;
+	for (idx_t b = 0; b < materialization.blocks.size(); b++) {
+		auto &block = materialization.blocks[b];
+		for (auto table : block.SourceTables()) {
+			auto entry = changes.changed.find(table);
+			if (entry == changes.changed.end()) {
+				continue;
+			}
+			auto &source = sources.by_table.at(table);
+			bool merges = table == block.home && !entry->second.deleted;
+			for (auto &atom : block.atoms) {
+				merges = merges && SemanticAggregateKindMerges(atom.kind);
+			}
+			if (!merges) {
+				stale_reason = SourceChangedReason(source);
+				return {};
+			}
+			result[b] =
+			    SemanticMaterializationTail {source, watermark.at(source.catalog), changes.current.at(source.catalog)};
+		}
+	}
+	return result;
+}
+
+} // namespace
+
 SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, const SemanticModel &model,
                                                        const SemanticMaterialization &materialization) {
 	SemanticMaterializationStatus status;
@@ -281,80 +364,31 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 	if (!sources.Covers(watermark)) {
 		stale_reason = "its sources are not change-tracked (only DuckLake tables are), so its freshness is unknown";
 	} else {
-		SemanticChangeTracker tracker(context);
-		map<string, idx_t> current;
-		//! the sources with row changes (and no other changes) since the watermark
-		map<idx_t, SemanticTableChanges> changed;
-		for (auto &entry : watermark) {
-			auto changes = tracker.CatalogChanges(entry.first, entry.second);
-			current[entry.first] = changes.current;
-			if (changes.current == entry.second) {
-				continue;
-			}
-			if (!changes.available) {
-				stale_reason = "the changes since its snapshot are no longer available";
-				break;
-			}
-			for (auto &source : sources.by_table) {
-				if (source.second.catalog != entry.first) {
-					continue;
-				}
-				auto row_changes = changes.RowChanges(source.second);
-				if (changes.SchemaChanged(source.second)) {
-					stale_reason = "source " + source.second.catalog + "." + source.second.schema + "." +
-					               source.second.table + " changed since its last refresh";
-					break;
-				}
-				if (row_changes.Any()) {
-					changed[source.first] = row_changes;
-				}
-			}
-			if (!stale_reason.empty()) {
-				break;
-			}
-		}
-		// blocks whose home table only had rows inserted are read with those rows: their states merge
-		vector<string> tail_tables;
-		for (idx_t b = 0; stale_reason.empty() && b < materialization.blocks.size(); b++) {
-			auto &block = materialization.blocks[b];
-			for (auto table : block.SourceTables()) {
-				auto entry = changed.find(table);
-				if (entry == changed.end()) {
-					continue;
-				}
-				auto &source = sources.by_table.at(table);
-				bool merges = table == block.home && !entry->second.deleted;
-				for (auto &atom : block.atoms) {
-					merges = merges && SemanticAggregateKindMerges(atom.kind);
-				}
-				if (!merges) {
-					stale_reason = "source " + source.catalog + "." + source.schema + "." + source.table +
-					               " changed since its last refresh";
-					break;
-				}
-				status.tails[b] =
-				    SemanticMaterializationTail {source.catalog, source.schema, source.table,
-				                                 watermark.at(source.catalog), current.at(source.catalog)};
-				tail_tables.push_back(source.catalog + "." + source.schema + "." + source.table + " since snapshot " +
-				                      to_string(watermark.at(source.catalog)));
-			}
-		}
-		if (stale_reason.empty() && changed.empty()) {
+		auto changes = CollectSourceChanges(context, sources, watermark);
+		stale_reason = changes.stale_reason;
+		if (stale_reason.empty() && changes.changed.empty()) {
 			// unchanged sources: the materialization is correct at the current snapshots too
 			lock_guard<mutex> guard(state.lock);
 			if (state.watermark == watermark) {
-				state.watermark = current;
+				state.watermark = changes.current;
 				state.verified_at = Timestamp::GetCurrentTimestamp();
 			}
 			status.usable = true;
 			return status;
 		}
 		if (stale_reason.empty()) {
+			// rows were inserted: blocks whose states merge are read with them
+			status.tails = PlanTails(materialization, sources, watermark, changes, stale_reason);
+		}
+		if (stale_reason.empty()) {
+			vector<string> tables;
+			for (auto &tail : status.tails) {
+				tables.push_back(tail.second.source.QualifiedName() + " since snapshot " + to_string(tail.second.from));
+			}
 			status.usable = true;
-			status.reason = "reads the rows inserted into " + StringUtil::Join(tail_tables, ", ");
+			status.reason = "reads the rows inserted into " + StringUtil::Join(tables, ", ");
 			return status;
 		}
-		status.tails.clear();
 	}
 	if (model.definition->has_max_staleness) {
 		auto age =

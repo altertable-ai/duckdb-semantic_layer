@@ -85,6 +85,18 @@ unique_ptr<ParsedExpression> ExpandMembers(const SemanticModel &model, const Par
 	return result;
 }
 
+//! The stored dimensions of a materialization as `block` reads them (with expanded members, see ExpandMembers)
+using SemanticStoredDimensions = shared_ptr<const vector<unique_ptr<ParsedExpression>>>;
+
+SemanticStoredDimensions StoredDimensions(const SemanticModel &model, const SemanticMaterialization &materialization,
+                                          const SemanticBlockKey &block) {
+	auto result = make_shared_ptr<vector<unique_ptr<ParsedExpression>>>();
+	for (idx_t d = 0; d < materialization.dimension_count; d++) {
+		result->push_back(ExpandMembers(model, *materialization.spec.items[d].resolved, block));
+	}
+	return std::move(result);
+}
+
 //! Copies `expr`, rewriting each child with `rewrite`; null when one cannot be rewritten
 template <class FUNC>
 unique_ptr<ParsedExpression> RewriteChildren(const ParsedExpression &expr, FUNC rewrite) {
@@ -107,37 +119,53 @@ unique_ptr<ParsedExpression> RewriteChildren(const ParsedExpression &expr, FUNC 
 
 //! The rows of a stored block as a query reads them: its dimension columns (<alias>.__sv_d<i>), and the logical tables
 //! joined back to them. A table is joined back through the first relationship on its path from the block's home table
-//! whose referencing key the stored rows can compute: the expressions reading it are compiled in a join scope rooted
-//! at the referenced table, LEFT JOINed (many-to-one, so no stored row is repeated) on that key.
+//! whose key the stored rows can compute: the expressions reading it are compiled in a join scope rooted at the
+//! referenced table, LEFT JOINed (many-to-one, so no stored row is repeated) on that key.
 class StoredBlockScope {
 public:
-	StoredBlockScope(const SemanticModel &model, const SemanticMaterialization &materialization,
-	                 const SemanticBlockKey &block, string alias, SemanticExpressionCompiler &compiler,
-	                 SemanticAliasGenerator &aliases)
-	    : model(model), block(block), alias(std::move(alias)), compiler(compiler), aliases(aliases) {
-		for (idx_t d = 0; d < materialization.dimension_count; d++) {
-			stored.push_back(ExpandMembers(model, *materialization.spec.items[d].resolved, block));
-		}
+	StoredBlockScope(const SemanticModel &model, SemanticStoredDimensions stored, const SemanticBlockKey &block,
+	                 string alias, SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases)
+	    : model(model), stored(std::move(stored)), block(block), alias(std::move(alias)), compiler(compiler),
+	      aliases(aliases) {
 	}
 
-	//! Row-level `expr` (resolved) over the stored rows, or null when they cannot compute it
+	//! Row-level `expr` (resolved) over the stored rows, or null when they cannot compute it. The stored dimensions
+	//! alone are preferred to the tables joined back.
 	unique_ptr<ParsedExpression> Rewrite(const ParsedExpression &expr) {
-		auto direct = RewriteOverDimensions(*ExpandMembers(model, expr, block));
-		return direct ? std::move(direct) : RewriteJoined(expr);
+		auto expanded = ExpandMembers(model, expr, block);
+		auto result = RewriteNode(expr, *expanded, false);
+		return result ? std::move(result) : RewriteNode(expr, *expanded, true);
 	}
 
-	//! The stored dimension a rewritten expression is, or invalid
-	optional_idx StoredDimension(const ParsedExpression &rewritten) const {
-		for (idx_t d = 0; d < stored.size(); d++) {
-			if (rewritten.Equals(*Dimension(d))) {
-				return d;
+	//! Rewrites the grouping expressions of a read (its dimensions or keys) into `result`, recording the stored
+	//! dimensions they group by; false when one cannot be computed
+	bool RewriteGrouping(const vector<const ParsedExpression *> &exprs, vector<unique_ptr<ParsedExpression>> &result) {
+		for (auto *expr : exprs) {
+			auto rewritten = Rewrite(*expr);
+			if (!rewritten) {
+				return false;
+			}
+			for (idx_t d = 0; d < stored->size(); d++) {
+				if (rewritten->Equals(*Dimension(d))) {
+					grouped.insert(d);
+				}
+			}
+			result.push_back(std::move(rewritten));
+		}
+		return true;
+	}
+
+	//! Whether `atoms` can be aggregated from the stored groups: grouped as stored, or rolled up by merging states
+	bool Aggregates(const vector<const SemanticMaterializedAtom *> &atoms) const {
+		if (grouped.size() == stored->size()) {
+			return true;
+		}
+		for (auto *atom : atoms) {
+			if (!SemanticAggregateKindMerges(atom->kind)) {
+				return false;
 			}
 		}
-		return optional_idx();
-	}
-
-	idx_t DimensionCount() const {
-		return stored.size();
+		return true;
 	}
 
 	//! The FROM clause: `rows` (the stored rows) joined with the tables joined back
@@ -169,7 +197,7 @@ public:
 private:
 	struct JoinBack {
 		idx_t relationship;
-		//! The referencing key over the stored rows (and earlier join-backs)
+		//! The relationship's key over the stored rows (and earlier join-backs)
 		vector<unique_ptr<ParsedExpression>> keys;
 		unique_ptr<SemanticJoinScope> scope;
 	};
@@ -178,25 +206,12 @@ private:
 		return ColumnRef(SemanticDimensionColumn(d), alias);
 	}
 
-	//! `expr` (with expanded members) over the stored dimensions only, or null when it reads anything else
-	unique_ptr<ParsedExpression> RewriteOverDimensions(const ParsedExpression &expr) const {
-		for (idx_t d = 0; d < stored.size(); d++) {
-			if (expr.Equals(*stored[d])) {
-				return Dimension(d);
-			}
-		}
-		if (!SemanticMarkers::Classify(expr).Is(SemanticRefKind::NONE) ||
-		    expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-			return nullptr;
-		}
-		return RewriteChildren(expr, [&](const ParsedExpression &child) { return RewriteOverDimensions(child); });
-	}
-
-	//! `expr` over the stored dimensions and the tables joined back, or null
-	unique_ptr<ParsedExpression> RewriteJoined(const ParsedExpression &expr) {
-		auto expanded = ExpandMembers(model, expr, block);
-		for (idx_t d = 0; d < stored.size(); d++) {
-			if (expanded->Equals(*stored[d])) {
+	//! `expr` over the stored dimensions (and, with `join`, the tables joined back), or null. `expanded` is `expr`
+	//! with its members expanded (ExpandMembers), compared with the stored dimensions node by node.
+	unique_ptr<ParsedExpression> RewriteNode(const ParsedExpression &expr, const ParsedExpression &expanded,
+	                                         bool join) {
+		for (idx_t d = 0; d < stored->size(); d++) {
+			if (expanded.Equals(*(*stored)[d])) {
 				return Dimension(d);
 			}
 		}
@@ -204,38 +219,51 @@ private:
 			return nullptr;
 		}
 		auto ref = SemanticMarkers::Classify(expr);
-		bool row_member = ref.Is(SemanticRefKind::MEMBER) && model.members[ref.index].IsRowLevel();
-		if (ref.Is(SemanticRefKind::COLUMN) || row_member) {
-			auto table = row_member ? model.members[ref.index].table : ref.index;
-			if (model.IsTimeSpine(table)) {
-				return nullptr;
-			}
-			if (table != block.home && model.Reaches(block.home, table)) {
-				auto join = JoinBackTo(table);
-				if (join) {
-					try {
-						auto result = compiler.Row(expr, *join->scope, DConstants::INVALID_INDEX, "Invalid dimension");
-						result->SetAlias(expr.GetAlias());
-						return result;
-					} catch (std::exception &) {
-						// compiled from the sources instead, which reports the error
-						return nullptr;
-					}
-				}
-			}
-			if (!row_member) {
-				return nullptr;
-			}
-			auto result = RewriteJoined(*model.members[ref.index].resolved);
-			if (result) {
-				result->SetAlias(expr.GetAlias());
-			}
-			return result;
+		if (ref.Is(SemanticRefKind::NONE)) {
+			// ExpandMembers copies the node: its children are those of `expanded`, in the same order
+			vector<reference<const ParsedExpression>> expanded_children;
+			ParsedExpressionIterator::EnumerateChildren(
+			    expanded, [&](const ParsedExpression &child) { expanded_children.push_back(child); });
+			idx_t next = 0;
+			return RewriteChildren(expr, [&](const ParsedExpression &child) {
+				return RewriteNode(child, expanded_children[next++].get(), join);
+			});
 		}
-		if (!ref.Is(SemanticRefKind::NONE)) {
+		bool row_member = ref.Is(SemanticRefKind::MEMBER) && model.members[ref.index].IsRowLevel();
+		if (!ref.Is(SemanticRefKind::COLUMN) && !row_member) {
 			return nullptr;
 		}
-		return RewriteChildren(expr, [&](const ParsedExpression &child) { return RewriteJoined(child); });
+		// the time spine is never joined back: its dimensions are computed from the stored days
+		auto table = row_member ? model.members[ref.index].table : ref.index;
+		if (join && !model.IsTimeSpine(table)) {
+			auto joined = JoinedValue(expr, table);
+			if (joined) {
+				return joined;
+			}
+		}
+		// a member ExpandMembers keeps (it reads another TIME than the stored rows) is only read joined back
+		if (!row_member || SemanticMarkers::Classify(expanded).Is(SemanticRefKind::MEMBER)) {
+			return nullptr;
+		}
+		auto result = RewriteNode(*model.members[ref.index].resolved, expanded, join);
+		if (result) {
+			result->SetAlias(expr.GetAlias());
+		}
+		return result;
+	}
+
+	//! `expr`, a column or row-level member of `table`, compiled in the scope of `table` joined back; or null
+	unique_ptr<ParsedExpression> JoinedValue(const ParsedExpression &expr, idx_t table) {
+		if (table == block.home || !model.Reaches(block.home, table)) {
+			return nullptr;
+		}
+		auto join = JoinBackTo(table);
+		if (!join) {
+			return nullptr;
+		}
+		auto result = compiler.Row(expr, *join->scope, DConstants::INVALID_INDEX, "Invalid dimension");
+		result->SetAlias(expr.GetAlias());
+		return result;
 	}
 
 	//! The join-back reading `table`: through the first joinable relationship of its path, or null
@@ -244,13 +272,23 @@ private:
 		if (model.TryPath(block.home, table, block.using_relationships, path) != SemanticPathResult::FOUND) {
 			return nullptr;
 		}
-		for (auto &edge : path) {
+		for (idx_t e = 0; e < path.size(); e++) {
+			auto &edge = path[e];
 			auto &rel = model.relationships[edge.relationship];
-			if (rel.asof_index != DConstants::INVALID_INDEX || rel.is_range || model.IsTimeSpine(edge.target)) {
+			if (!rel.IsEquiJoin() || model.IsTimeSpine(edge.target)) {
 				return nullptr;
 			}
 			if (edge.reversed) {
 				continue;
+			}
+			// the joined back scope reads `table` through the rest of the path
+			vector<SemanticEdge> rest;
+			if (model.TryPath(rel.to_table, table, block.using_relationships, rest) != SemanticPathResult::FOUND ||
+			    !std::equal(rest.begin(), rest.end(), path.begin() + NumericCast<int64_t>(e + 1), path.end(),
+			                [](const SemanticEdge &a, const SemanticEdge &b) {
+				                return a.relationship == b.relationship && a.reversed == b.reversed;
+			                })) {
+				return nullptr;
 			}
 			auto join = JoinBackThrough(edge.relationship);
 			if (join) {
@@ -268,31 +306,18 @@ private:
 		// also stops a key that would need its own join (rejected when the model is built)
 		attempted[relationship] = nullptr;
 		auto &rel = model.relationships[relationship];
-		auto join = make_uniq<JoinBack>();
-		join->relationship = relationship;
 		// the referencing key, else the referenced one when it is stored (NULL for rows without a referenced row, which
 		// the join leaves NULL too)
-		for (auto referenced : {false, true}) {
-			join->keys.clear();
-			for (idx_t c = 0; c < rel.from_columns.size(); c++) {
-				auto member = rel.from_members.empty() ? DConstants::INVALID_INDEX : rel.from_members[c];
-				auto key = referenced ? SemanticMarkers::Column(rel.to_table, rel.to_columns[c])
-				           : member == DConstants::INVALID_INDEX
-				               ? SemanticMarkers::Column(rel.from_table, rel.from_columns[c])
-				               : SemanticMarkers::Member(member);
-				auto rewritten = Rewrite(*key);
-				if (!rewritten) {
-					break;
-				}
-				join->keys.push_back(std::move(rewritten));
-			}
-			if (join->keys.size() == rel.from_columns.size()) {
-				break;
-			}
+		auto keys = RewriteKey(rel, false);
+		if (keys.empty()) {
+			keys = RewriteKey(rel, true);
 		}
-		if (join->keys.size() != rel.from_columns.size()) {
+		if (keys.empty()) {
 			return nullptr;
 		}
+		auto join = make_uniq<JoinBack>();
+		join->relationship = relationship;
+		join->keys = std::move(keys);
 		join->scope = make_uniq<SemanticJoinScope>(model, aliases, rel.to_table, block.using_relationships,
 		                                           aliases.NestedPrefix());
 		joins.push_back(std::move(join));
@@ -300,13 +325,33 @@ private:
 		return joins.back().get();
 	}
 
+	//! The key of `rel` (its referencing or `referenced` side) over the stored rows, or empty. The join-backs it
+	//! needs are kept only when every column of the key is computed.
+	vector<unique_ptr<ParsedExpression>> RewriteKey(const SemanticRelationship &rel, bool referenced) {
+		auto joined = joins.size();
+		auto tried = attempted;
+		vector<unique_ptr<ParsedExpression>> result;
+		for (idx_t c = 0; c < rel.from_columns.size(); c++) {
+			auto key = referenced ? SemanticMarkers::Column(rel.to_table, rel.to_columns[c]) : rel.ReferencingKey(c);
+			auto rewritten = Rewrite(*key);
+			if (!rewritten) {
+				joins.erase(joins.begin() + NumericCast<int64_t>(joined), joins.end());
+				attempted = std::move(tried);
+				return {};
+			}
+			result.push_back(std::move(rewritten));
+		}
+		return result;
+	}
+
 	const SemanticModel &model;
+	SemanticStoredDimensions stored;
 	SemanticBlockKey block;
 	string alias;
 	SemanticExpressionCompiler &compiler;
 	SemanticAliasGenerator &aliases;
-	//! The stored dimensions, with expanded members
-	vector<unique_ptr<ParsedExpression>> stored;
+	//! The stored dimensions the grouping expressions are (RewriteGrouping)
+	set<idx_t> grouped;
 	//! Join-backs in join order (a key reads the earlier ones)
 	vector<unique_ptr<JoinBack>> joins;
 	map<idx_t, optional_ptr<JoinBack>> attempted;
@@ -324,9 +369,9 @@ public:
 			return model.tables[table].source->Copy();
 		}
 		vector<unique_ptr<ParsedExpression>> children;
-		children.push_back(ConstantExpression::FromValue(Value(tail.catalog)));
-		children.push_back(ConstantExpression::FromValue(Value(tail.schema)));
-		children.push_back(ConstantExpression::FromValue(Value(tail.table)));
+		children.push_back(ConstantExpression::FromValue(Value(tail.source.catalog)));
+		children.push_back(ConstantExpression::FromValue(Value(tail.source.schema)));
+		children.push_back(ConstantExpression::FromValue(Value(tail.source.table)));
 		children.push_back(ConstantExpression::FromValue(Value::BIGINT(NumericCast<int64_t>(tail.from + 1))));
 		children.push_back(ConstantExpression::FromValue(Value::BIGINT(NumericCast<int64_t>(tail.to))));
 		auto ref = make_uniq<TableFunctionRef>();
@@ -352,69 +397,43 @@ bool StoresChildAggregate(const SemanticAtom &stored, const SemanticAtom &atom) 
 	       stored.aggregate->Equals(*atom.aggregate);
 }
 
-//! The value of a child aggregation read at the stored grain (each key one stored group, or none: a row without child
-//! rows). A count over no rows is 0, which the missing group must give too; other aggregates stored as they are
-//! answer only when they are known to be NULL over no rows. Null when the aggregate cannot be read this way.
-unique_ptr<ParsedExpression> StoredGroupValue(const SemanticMaterializedAtom &atom, const string &alias) {
-	auto value = SemanticRollupExpression(atom, alias);
-	if (SemanticAggregateKindMerges(atom.kind)) {
-		return value;
+//! A stored block able to answer a read, before its rows are known to be fresh
+struct StoredRead {
+	unique_ptr<StoredBlockScope> scope;
+	unique_ptr<SemanticMaterializedRead> read;
+};
+
+//! Per atom, the stored atom of `block` computing it (`stores(stored, atom)`), or empty when one is not stored
+template <class FUNC>
+vector<const SemanticMaterializedAtom *> StoredAtoms(const SemanticMaterializedBlock &block,
+                                                     const vector<const SemanticAtom *> &atoms, FUNC stores) {
+	vector<const SemanticMaterializedAtom *> result;
+	for (auto *atom : atoms) {
+		auto found =
+		    std::find_if(block.atoms.begin(), block.atoms.end(),
+		                 [&](const SemanticMaterializedAtom &candidate) { return stores(candidate.atom, *atom); });
+		if (found == block.atoms.end()) {
+			return {};
+		}
+		result.push_back(&*found);
 	}
-	auto name = StringUtil::Lower(atom.atom.aggregate->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
-	static const case_insensitive_set_t COUNTS {"count", "count_star", "count_if", "countif", "approx_count_distinct"};
-	static const case_insensitive_set_t NULL_WHEN_EMPTY {"sum",
-	                                                     "avg",
-	                                                     "mean",
-	                                                     "min",
-	                                                     "max",
-	                                                     "median",
-	                                                     "mode",
-	                                                     "quantile",
-	                                                     "quantile_cont",
-	                                                     "quantile_disc",
-	                                                     "approx_quantile",
-	                                                     "list",
-	                                                     "array_agg",
-	                                                     "string_agg",
-	                                                     "group_concat",
-	                                                     "listagg",
-	                                                     "first",
-	                                                     "last",
-	                                                     "any_value",
-	                                                     "arbitrary",
-	                                                     "arg_min",
-	                                                     "arg_max",
-	                                                     "argmin",
-	                                                     "argmax",
-	                                                     "min_by",
-	                                                     "max_by",
-	                                                     "bool_and",
-	                                                     "bool_or",
-	                                                     "stddev",
-	                                                     "stddev_samp",
-	                                                     "stddev_pop",
-	                                                     "variance",
-	                                                     "var_samp",
-	                                                     "var_pop",
-	                                                     "product"};
-	if (COUNTS.count(name)) {
-		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE);
-		coalesce->GetChildrenMutable().push_back(std::move(value));
-		coalesce->GetChildrenMutable().push_back(
-		    make_uniq<CastExpression>(atom.type, ConstantExpression::FromValue(Value::BIGINT(0))));
-		return std::move(coalesce);
-	}
-	return NULL_WHEN_EMPTY.count(name) ? std::move(value) : nullptr;
+	return result;
 }
 
 } // namespace
 
 SemanticMaterializationMatcher::SemanticMaterializationMatcher(ClientContext &context, const SemanticModel &model)
-    : context(context), model(model), enabled(true) {
+    : context(context), model(model), enabled(true),
+      candidates(model.materializations.begin(), model.materializations.end()) {
 	Value setting;
 	if (context.TryGetCurrentSetting(SEMANTIC_VIEW_MATERIALIZATIONS_SETTING, setting) && !setting.IsNull()) {
 		enabled = BooleanValue::Get(setting);
 	}
+	// the coarsest first: they have the fewest groups to aggregate
+	std::stable_sort(candidates.begin(), candidates.end(),
+	                 [](const shared_ptr<SemanticMaterialization> &a, const shared_ptr<SemanticMaterialization> &b) {
+		                 return a->dimension_count < b->dimension_count;
+	                 });
 }
 
 const SemanticMaterializationStatus &
@@ -424,16 +443,6 @@ SemanticMaterializationMatcher::Status(const SemanticMaterialization &materializ
 		entry = status_cache.emplace(&materialization, GetMaterializationStatus(context, model, materialization)).first;
 	}
 	return entry->second;
-}
-
-vector<shared_ptr<SemanticMaterialization>> SemanticMaterializationMatcher::Candidates() const {
-	vector<shared_ptr<SemanticMaterialization>> candidates(model.materializations.begin(),
-	                                                       model.materializations.end());
-	std::stable_sort(candidates.begin(), candidates.end(),
-	                 [](const shared_ptr<SemanticMaterialization> &a, const shared_ptr<SemanticMaterialization> &b) {
-		                 return a->dimension_count < b->dimension_count;
-	                 });
-	return candidates;
 }
 
 unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMaterialization &materialization,
@@ -472,147 +481,102 @@ unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMa
 	return MakeSubqueryRef(std::move(rows), alias);
 }
 
-unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(
-    const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
-    const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where,
-    SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) {
-	if (!enabled || block.non_additive_member != DConstants::INVALID_INDEX ||
-	    block.cumulative != DConstants::INVALID_INDEX) {
+template <class FUNC>
+unique_ptr<SemanticMaterializedRead>
+SemanticMaterializationMatcher::FirstRead(idx_t home, const vector<idx_t> &using_relationships,
+                                          const SemanticBlockKey &block, FUNC match) {
+	if (!enabled) {
 		return nullptr;
 	}
-	for (auto &materialization : Candidates()) {
+	for (auto &materialization : candidates) {
 		for (idx_t b = 0; b < materialization->blocks.size(); b++) {
 			auto &stored = materialization->blocks[b];
-			if (stored.home != block.home || stored.using_relationships != block.using_relationships) {
+			if (stored.home != home || stored.using_relationships != using_relationships) {
 				continue;
 			}
-			// every aggregate of the query block must be stored
-			vector<const SemanticMaterializedAtom *> mapped;
-			for (auto a : atoms) {
-				auto &atom = all_atoms[a];
-				optional_ptr<const SemanticMaterializedAtom> found;
-				for (auto &candidate : stored.atoms) {
-					if (candidate.atom.Equals(atom)) {
-						found = &candidate;
-						break;
-					}
-				}
-				if (!found) {
-					break;
-				}
-				mapped.push_back(found.get());
-			}
-			if (mapped.size() != atoms.size()) {
+			StoredRead found = match(*materialization, b, StoredDimensions(model, *materialization, block));
+			if (!found.read || !Status(*materialization).usable) {
 				continue;
 			}
-			// the query's dimensions and filter must be computable from the stored rows
-			StoredBlockScope scope(model, *materialization, block, MATERIALIZATION_ALIAS, compiler, aliases);
-			auto read = make_uniq<SemanticMaterializedRead>();
-			set<idx_t> grouped;
-			bool computable = true;
-			for (auto *dimension : dimensions) {
-				auto rewritten = scope.Rewrite(*dimension);
-				if (!rewritten) {
-					computable = false;
-					break;
-				}
-				auto stored_dimension = scope.StoredDimension(*rewritten);
-				if (stored_dimension.IsValid()) {
-					grouped.insert(stored_dimension.GetIndex());
-				}
-				read->dimensions.push_back(std::move(rewritten));
-			}
-			if (computable && where) {
-				read->where = scope.Rewrite(*where);
-				computable = read->where != nullptr;
-			}
-			if (!computable) {
-				continue;
-			}
-			// grouping by fewer dimensions than stored rolls the stored groups up
-			bool rollup = grouped.size() != materialization->dimension_count;
-			bool rollup_possible = true;
-			for (auto *atom : mapped) {
-				rollup_possible = rollup_possible && SemanticAggregateKindMerges(atom->kind);
-			}
-			if ((rollup && !rollup_possible) || !Status(*materialization).usable) {
-				continue;
-			}
-			read->table = scope.BuildFrom(StoredRows(*materialization, b, MATERIALIZATION_ALIAS));
-			for (auto *atom : mapped) {
-				read->aggregates.push_back(SemanticRollupExpression(*atom, MATERIALIZATION_ALIAS));
-			}
+			found.read->table = found.scope->BuildFrom(StoredRows(*materialization, b, found.scope->Alias()));
 			used = true;
-			return read;
+			return std::move(found.read);
 		}
 	}
 	return nullptr;
+}
+
+unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const SemanticBlockRequest &request,
+                                                                          SemanticExpressionCompiler &compiler,
+                                                                          SemanticAliasGenerator &aliases) {
+	auto &block = request.block;
+	if (block.non_additive_member != DConstants::INVALID_INDEX || block.cumulative != DConstants::INVALID_INDEX) {
+		return nullptr;
+	}
+	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
+	                 SemanticStoredDimensions stored) -> StoredRead {
+		// every aggregate of the block, and the query's dimensions and filter computed from the stored rows
+		auto atoms = StoredAtoms(
+		    materialization.blocks[b], request.atoms,
+		    [](const SemanticAtom &stored_atom, const SemanticAtom &atom) { return stored_atom.Equals(atom); });
+		if (atoms.size() != request.atoms.size()) {
+			return {};
+		}
+		StoredRead result {
+		    make_uniq<StoredBlockScope>(model, std::move(stored), block, MATERIALIZATION_ALIAS, compiler, aliases),
+		    make_uniq<SemanticMaterializedRead>()};
+		auto &scope = *result.scope;
+		auto &read = *result.read;
+		if (!scope.RewriteGrouping(request.dimensions, read.dimensions) || !scope.Aggregates(atoms)) {
+			return {};
+		}
+		if (request.where) {
+			read.where = scope.Rewrite(*request.where);
+			if (!read.where) {
+				return {};
+			}
+		}
+		for (auto *atom : atoms) {
+			read.aggregates.push_back(SemanticRollupExpression(*atom, scope.Alias()));
+		}
+		return result;
+	};
+	return FirstRead(block.home, block.using_relationships, block, match);
 }
 
 unique_ptr<SemanticMaterializedRead>
 SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
                                           const vector<vector<unique_ptr<ParsedExpression>>> &keys,
                                           SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) {
-	if (!enabled) {
-		return nullptr;
-	}
 	auto block = atom.BlockKey();
-	for (auto &materialization : Candidates()) {
-		for (idx_t b = 0; b < materialization->blocks.size(); b++) {
-			auto &stored = materialization->blocks[b];
-			if (stored.home != atom.home || stored.using_relationships != atom.context.using_relationships) {
-				continue;
+	// nested in the query (correlated with its rows)
+	auto alias = aliases.NestedPrefix() + "mat";
+	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
+	                 SemanticStoredDimensions stored) -> StoredRead {
+		auto atoms = StoredAtoms(materialization.blocks[b], {&atom}, StoresChildAggregate);
+		if (atoms.empty()) {
+			return {};
+		}
+		auto value = SemanticGroupValueExpression(*atoms[0], alias);
+		if (!value) {
+			return {};
+		}
+		for (auto &alternative : keys) {
+			StoredRead result {make_uniq<StoredBlockScope>(model, stored, block, alias, compiler, aliases),
+			                   make_uniq<SemanticMaterializedRead>()};
+			vector<const ParsedExpression *> exprs;
+			for (auto &key : alternative) {
+				exprs.push_back(key.get());
 			}
-			optional_ptr<const SemanticMaterializedAtom> found;
-			for (auto &candidate : stored.atoms) {
-				if (StoresChildAggregate(candidate.atom, atom)) {
-					found = &candidate;
-					break;
-				}
-			}
-			if (!found) {
-				continue;
-			}
-			for (auto &alternative : keys) {
-				StoredBlockScope scope(model, *materialization, block, aliases.NestedPrefix() + "mat", compiler,
-				                       aliases);
-				vector<unique_ptr<ParsedExpression>> rewritten;
-				set<idx_t> grouped;
-				for (auto &key : alternative) {
-					auto expr = scope.Rewrite(*key);
-					if (!expr) {
-						break;
-					}
-					auto stored_dimension = scope.StoredDimension(*expr);
-					if (stored_dimension.IsValid()) {
-						grouped.insert(stored_dimension.GetIndex());
-					}
-					rewritten.push_back(std::move(expr));
-				}
-				if (rewritten.size() != alternative.size()) {
-					continue;
-				}
-				// the rows of one key are one stored group, or are rolled up
-				if (grouped.size() != scope.DimensionCount() && !SemanticAggregateKindMerges(found->kind)) {
-					continue;
-				}
-				auto value = StoredGroupValue(*found, scope.Alias());
-				if (!value) {
-					break;
-				}
-				if (!Status(*materialization).usable) {
-					break;
-				}
-				auto read = make_uniq<SemanticMaterializedRead>();
-				read->table = scope.BuildFrom(StoredRows(*materialization, b, scope.Alias()));
-				read->dimensions = std::move(rewritten);
-				read->aggregates.push_back(std::move(value));
-				used = true;
-				return read;
+			// the rows of one key are one stored group, or are rolled up
+			if (result.scope->RewriteGrouping(exprs, result.read->dimensions) && result.scope->Aggregates(atoms)) {
+				result.read->aggregates.push_back(std::move(value));
+				return result;
 			}
 		}
-	}
-	return nullptr;
+		return {};
+	};
+	return FirstRead(atom.home, atom.context.using_relationships, block, match);
 }
 
 } // namespace duckdb

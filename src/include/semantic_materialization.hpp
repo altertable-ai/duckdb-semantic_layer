@@ -19,6 +19,7 @@
 
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "semantic_change_tracking.hpp"
 #include "semantic_query_compiler.hpp"
 
 namespace duckdb {
@@ -180,9 +181,7 @@ string RefreshSemanticMaterialization(ClientContext &context, const SemanticMode
 //! Rows inserted into the home table of a block since the snapshot the materialization is correct at: a query reads
 //! the stored states merged with those of the inserted rows (DuckLake snapshots `from` + 1 to `to`)
 struct SemanticMaterializationTail {
-	string catalog;
-	string schema;
-	string table;
+	SemanticSourceTable source;
 	idx_t from;
 	idx_t to;
 };
@@ -204,10 +203,8 @@ class SemanticMaterializationMatcher : public SemanticMaterializationProvider {
 public:
 	SemanticMaterializationMatcher(ClientContext &context, const SemanticModel &model);
 
-	unique_ptr<SemanticMaterializedRead>
-	Find(const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
-	     const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where,
-	     SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) override;
+	unique_ptr<SemanticMaterializedRead> Find(const SemanticBlockRequest &request, SemanticExpressionCompiler &compiler,
+	                                          SemanticAliasGenerator &aliases) override;
 	unique_ptr<SemanticMaterializedRead> FindChild(const SemanticAtom &atom,
 	                                               const vector<vector<unique_ptr<ParsedExpression>>> &keys,
 	                                               SemanticExpressionCompiler &compiler,
@@ -221,14 +218,19 @@ public:
 private:
 	//! The materialization's status, checked once per query
 	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
-	//! The materializations, the coarsest first: they have the fewest groups to aggregate
-	vector<shared_ptr<SemanticMaterialization>> Candidates() const;
+	//! The first read `match` (materialization, block index, its stored dimensions as `block` reads them) finds in a
+	//! stored block of `home` and `using_relationships` whose rows are fresh
+	template <class FUNC>
+	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
+	                                               const SemanticBlockKey &block, FUNC match);
 	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail)
 	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias);
 
 	ClientContext &context;
 	const SemanticModel &model;
 	bool enabled;
+	//! The materializations, the coarsest first: they have the fewest groups to aggregate
+	vector<shared_ptr<SemanticMaterialization>> candidates;
 	bool used = false;
 	map<const SemanticMaterialization *, SemanticMaterializationStatus> status_cache;
 };

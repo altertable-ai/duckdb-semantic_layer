@@ -18,6 +18,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "semantic_analysis.hpp"
 #include "semantic_join_scope.hpp"
+#include "semantic_materialization_provider.hpp"
 
 namespace duckdb {
 
@@ -79,37 +80,6 @@ struct SemanticBlockPlan {
 	SemanticBlockPlan &operator=(SemanticBlockPlan &&) noexcept = default;
 };
 
-//! A block of a query read from a materialization: SELECT <dimensions>, <aggregates> FROM table WHERE where GROUP BY
-struct SemanticMaterializedRead {
-	unique_ptr<TableRef> table;
-	//! Per query dimension, its expression over the table's columns
-	vector<unique_ptr<ParsedExpression>> dimensions;
-	//! The query's filter over the table's columns, or null
-	unique_ptr<ParsedExpression> where;
-	//! Per atom of the block (in the order given to Find), the aggregate computing it from the stored state
-	vector<unique_ptr<ParsedExpression>> aggregates;
-};
-
-//! Materializations a query may read blocks from (semantic_materialization.hpp). Expressions a materialization does
-//! not store, of tables joined back to the stored rows, are compiled with `compiler` (aliases from `aliases`).
-class SemanticMaterializationProvider {
-public:
-	virtual ~SemanticMaterializationProvider() = default;
-	//! A fresh materialization holding `atoms` (all of block `block`) at a grain from which `dimensions` and `where`
-	//! can be computed; nullptr when there is none
-	virtual unique_ptr<SemanticMaterializedRead>
-	Find(const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
-	     const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where,
-	     SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) = 0;
-	//! A fresh materialization holding `atom`, a child aggregation (aggregating the rows of atom.home that belong to a
-	//! row of another table), at a grain from which one of the `keys` alternatives (row-level expressions identifying
-	//! that row) can be computed. The read's dimensions are the keys, its only aggregate the atom rolled up.
-	virtual unique_ptr<SemanticMaterializedRead> FindChild(const SemanticAtom &atom,
-	                                                       const vector<vector<unique_ptr<ParsedExpression>>> &keys,
-	                                                       SemanticExpressionCompiler &compiler,
-	                                                       SemanticAliasGenerator &aliases) = 0;
-};
-
 //! Extra row filter of a state query, built in its block's scope from its compiled dimensions
 using SemanticRowFilter =
     std::function<unique_ptr<ParsedExpression>(SemanticJoinScope &scope, const vector<unique_ptr<ParsedExpression>> &)>;
@@ -120,7 +90,7 @@ using SemanticStateBuilder =
 struct SemanticCompileOptions {
 	//! Where logical tables are read from (default: their definitions)
 	optional_ptr<const SemanticTableSources> sources;
-	//! Materializations blocks can be read from (may be null)
+	//! Materializations blocks and child aggregations can be read from (null: always from the sources)
 	SemanticMaterializationProvider *materializations = nullptr;
 	//! State queries only: an extra row filter
 	SemanticRowFilter row_filter;

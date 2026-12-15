@@ -82,9 +82,9 @@ private:
 	struct Joined {
 		idx_t table;
 		SemanticEdge edge;
-		idx_t parent_table;
-		//! Per referencing key of a relationship keyed by a member: its compiled value (null for columns)
-		vector<unique_ptr<ParsedExpression>> member_keys;
+		//! Per key of the relationship: the parent side compared with the joined table's column (a column of the
+		//! parent table, or the value of a member key)
+		vector<unique_ptr<ParsedExpression>> parent_keys;
 	};
 
 	string AliasOf(idx_t table) const;
@@ -93,8 +93,8 @@ private:
 	//! metric_time.day: the TIME column of the table whose relationship enters the spine (joined like any of its
 	//! columns), cast to DATE. The spine itself is never joined.
 	unique_ptr<ParsedExpression> TimeColumn(idx_t spine, idx_t reader);
-	//! A row-level expression without aggregates (a member key) read in this scope
-	unique_ptr<ParsedExpression> RowValue(const ParsedExpression &expr, idx_t context);
+	//! A member key's value (SemanticRelationship::from_values: columns only) read in this scope
+	unique_ptr<ParsedExpression> ColumnValues(const ParsedExpression &expr);
 	unique_ptr<ParsedExpression> RangeLookup(const vector<SemanticEdge> &path, idx_t range_at, idx_t table,
 	                                         const string &column);
 

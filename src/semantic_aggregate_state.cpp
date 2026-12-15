@@ -36,21 +36,43 @@ bool SemanticAggregateKindMerges(SemanticAggregateKind kind) {
 	return kind != SemanticAggregateKind::OPAQUE;
 }
 
+static const case_insensitive_set_t MIN_BY_NAMES {"arg_min", "argmin", "min_by"};
+static const case_insensitive_set_t MAX_BY_NAMES {"arg_max", "argmax", "max_by"};
+
+//! The functions of arg_min / arg_max states: the aggregate, the extreme of its key, how two keys merge and compare
+struct ArgFunctions {
+	const char *aggregate;
+	const char *key;
+	const char *merge;
+	const char *better;
+};
+
+static ArgFunctions GetArgFunctions(SemanticAggregateKind kind) {
+	if (kind == SemanticAggregateKind::MIN_BY) {
+		return {"arg_min", "min", "least", " < "};
+	}
+	return {"arg_max", "max", "greatest", " > "};
+}
+
+static string AggregateName(const FunctionExpression &function) {
+	return StringUtil::Lower(function.FunctionName().GetIdentifierName());
+}
+
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type) {
 	auto &function = expr.Cast<FunctionExpression>();
 	if (function.Distinct() || function.ExportState() || (function.OrderBy() && !function.OrderBy()->orders.empty())) {
 		return SemanticAggregateKind::OPAQUE;
 	}
-	auto name = StringUtil::Lower(function.FunctionName().GetIdentifierName());
+	auto name = AggregateName(function);
 	if (name == "count_star" && ArgumentCount(function) == 0) {
 		return SemanticAggregateKind::COUNT;
 	}
 	if (ArgumentCount(function) == 2) {
 		// arg_min(v, k): the v of the row with the smallest k, among the rows where neither is NULL
-		if (name == "arg_min" || name == "argmin" || name == "min_by") {
+		if (MIN_BY_NAMES.count(name)) {
 			return SemanticAggregateKind::MIN_BY;
 		}
-		if (name == "arg_max" || name == "argmax" || name == "max_by") {
+		if (MAX_BY_NAMES.count(name)) {
 			return SemanticAggregateKind::MAX_BY;
 		}
 	}
@@ -120,7 +142,7 @@ vector<unique_ptr<ParsedExpression>> SemanticStateExpressions(const SemanticMate
 	case SemanticAggregateKind::MAX_BY: {
 		// the value, and the extreme key of the rows arg_min considers: those where neither argument is NULL
 		result.push_back(compiled.Copy());
-		auto key = Call(atom.kind == SemanticAggregateKind::MIN_BY ? "min" : "max", Argument(compiled, 1).Copy());
+		auto key = Call(GetArgFunctions(atom.kind).key, Argument(compiled, 1).Copy());
 		vector<unique_ptr<ParsedExpression>> conditions;
 		if (compiled.Filter()) {
 			conditions.push_back(compiled.Filter()->Copy());
@@ -180,7 +202,7 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 		vector<unique_ptr<ParsedExpression>> children;
 		children.push_back(column("_val"));
 		children.push_back(column("_key"));
-		result = Call(atom.kind == SemanticAggregateKind::MIN_BY ? "arg_min" : "arg_max", std::move(children));
+		result = Call(GetArgFunctions(atom.kind).aggregate, std::move(children));
 		break;
 	}
 	default:
@@ -188,6 +210,60 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 		break;
 	}
 	return make_uniq<CastExpression>(atom.type, std::move(result));
+}
+
+unique_ptr<ParsedExpression> SemanticGroupValueExpression(const SemanticMaterializedAtom &atom, const string &alias) {
+	auto value = SemanticRollupExpression(atom, alias);
+	if (SemanticAggregateKindMerges(atom.kind)) {
+		// the states of no rows roll up to the aggregate over no rows
+		return value;
+	}
+	// stored as is: any_value() of no stored rows is NULL
+	static const case_insensitive_set_t COUNTS {"count", "count_star", "count_if", "countif", "approx_count_distinct"};
+	static const case_insensitive_set_t NULL_WHEN_EMPTY {"sum",
+	                                                     "avg",
+	                                                     "mean",
+	                                                     "min",
+	                                                     "max",
+	                                                     "median",
+	                                                     "mode",
+	                                                     "quantile",
+	                                                     "quantile_cont",
+	                                                     "quantile_disc",
+	                                                     "approx_quantile",
+	                                                     "list",
+	                                                     "array_agg",
+	                                                     "string_agg",
+	                                                     "group_concat",
+	                                                     "listagg",
+	                                                     "first",
+	                                                     "last",
+	                                                     "any_value",
+	                                                     "arbitrary",
+	                                                     "arg_min",
+	                                                     "arg_max",
+	                                                     "argmin",
+	                                                     "argmax",
+	                                                     "min_by",
+	                                                     "max_by",
+	                                                     "bool_and",
+	                                                     "bool_or",
+	                                                     "stddev",
+	                                                     "stddev_samp",
+	                                                     "stddev_pop",
+	                                                     "variance",
+	                                                     "var_samp",
+	                                                     "var_pop",
+	                                                     "product"};
+	auto name = AggregateName(atom.atom.aggregate->Cast<FunctionExpression>());
+	if (COUNTS.count(name)) {
+		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE);
+		coalesce->GetChildrenMutable().push_back(std::move(value));
+		coalesce->GetChildrenMutable().push_back(
+		    make_uniq<CastExpression>(atom.type, ConstantExpression::FromValue(Value::BIGINT(0))));
+		return std::move(coalesce);
+	}
+	return NULL_WHEN_EMPTY.count(name) ? std::move(value) : nullptr;
 }
 
 SemanticAggregateMaintenance PlanSemanticAggregateMaintenance(const SemanticMaterializedAtom &atom) {
@@ -232,23 +308,22 @@ SemanticAggregateMaintenance PlanSemanticAggregateMaintenance(const SemanticMate
 	}
 	case SemanticAggregateKind::MIN_BY:
 	case SemanticAggregateKind::MAX_BY: {
-		auto is_min = atom.kind == SemanticAggregateKind::MIN_BY;
+		auto functions = GetArgFunctions(atom.kind);
 		auto &value = columns[0];
 		auto &key = columns[1];
 		auto inserted = [](const string &column) {
 			return "CASE WHEN __sv_sign > 0 THEN " + column + " END";
 		};
-		plan.delta.push_back(string(is_min ? "arg_min" : "arg_max") + "(" + inserted(value) + ", " + inserted(key) +
-		                     ") AS " + value);
-		plan.delta.push_back(string(is_min ? "min" : "max") + "(CASE WHEN __sv_sign > 0 AND " + value +
-		                     " IS NOT NULL THEN " + key + " END) AS " + key);
+		plan.delta.push_back(string(functions.aggregate) + "(" + inserted(value) + ", " + inserted(key) + ") AS " +
+		                     value);
+		plan.delta.push_back(string(functions.key) + "(CASE WHEN __sv_sign > 0 AND " + value + " IS NOT NULL THEN " +
+		                     key + " END) AS " + key);
 		// SET expressions read the stored row as it was: the value follows the key it is compared with
 		auto better = "__sv_d." + key + " IS NOT NULL AND (__sv_m." + key + " IS NULL OR __sv_d." + key +
-		              (is_min ? " < " : " > ") + "__sv_m." + key + ")";
+		              functions.better + "__sv_m." + key + ")";
 		plan.updates.push_back(value + " = CASE WHEN " + better + " THEN __sv_d." + value + " ELSE __sv_m." + value +
 		                       " END");
-		plan.updates.push_back(key + " = " + (is_min ? "least" : "greatest") + "(__sv_m." + key + ", __sv_d." + key +
-		                       ")");
+		plan.updates.push_back(key + " = " + functions.merge + "(__sv_m." + key + ", __sv_d." + key + ")");
 		plan.inserts.push_back("__sv_d." + value);
 		plan.inserts.push_back("__sv_d." + key);
 		plan.recompute = SemanticRecompute::DELETIONS;
