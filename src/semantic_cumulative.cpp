@@ -136,20 +136,22 @@ unique_ptr<ParsedExpression> LatestDate() {
 	return std::move(result);
 }
 
-//! Stage 2 over the raw rows: every row, with the latest date
-unique_ptr<SelectNode> BoundRows(unique_ptr<SelectNode> rows) {
+//! Stage 2 over the raw rows: every row, with the latest date when `bounded`
+unique_ptr<SelectNode> BoundRows(unique_ptr<SelectNode> rows, bool bounded) {
 	auto node = make_uniq<SelectNode>();
 	node->select_list.push_back(make_uniq<StarExpression>());
-	node->select_list.push_back(LatestDate());
+	if (bounded) {
+		node->select_list.push_back(LatestDate());
+	}
 	node->from_table = MakeSubqueryRef(std::move(rows), "__sv_rows");
 	return node;
 }
 
 //! Stage 2 when every aggregate of the block can be pre-aggregated: the rows grouped by date, leaves and the
 //! arguments of the DISTINCT aggregates (each distinct value is kept once), with the states of the other aggregates
-//! (as materializations store them), and the latest date. Rewrites `parts.aggregates` to roll the states up. nullptr
-//! (with `parts` unchanged) when an aggregate can only read the raw rows (MEDIAN, ordered aggregates, ...).
-unique_ptr<SelectNode> PreAggregate(ClientContext &context, SemanticCumulativeParts &parts) {
+//! (as materializations store them), and the latest date when `bounded`. Rewrites `parts.aggregates` to roll the states
+//! up. nullptr (with `parts` unchanged) when an aggregate can only read the raw rows (MEDIAN, ordered aggregates, ...).
+unique_ptr<SelectNode> PreAggregate(ClientContext &context, SemanticCumulativeParts &parts, bool bounded) {
 	// the result type of each aggregate picks its state
 	vector<LogicalType> types;
 	try {
@@ -211,19 +213,24 @@ unique_ptr<SelectNode> PreAggregate(ClientContext &context, SemanticCumulativePa
 		}
 		parts.aggregates[k] = SemanticRollupExpression(states[k], string());
 	}
-	node->select_list.push_back(LatestDate());
+	if (bounded) {
+		node->select_list.push_back(LatestDate());
+	}
 	node->from_table = MakeSubqueryRef(std::move(parts.rows), "__sv_rows");
 	GroupByAll(*node);
 	return node;
 }
 
-//! The date __sv_c lies in the window of anchor __sv_t, which does not come after the latest date
-unique_ptr<ParsedExpression> AnchorJoinCondition(const SemanticCumulative &cumulative) {
+//! The date __sv_c lies in the window of anchor __sv_t, and __sv_t is not after the latest date (spine anchors stop
+//! on their own)
+unique_ptr<ParsedExpression> AnchorJoinCondition(const SemanticCumulative &cumulative, bool spine) {
 	vector<unique_ptr<ParsedExpression>> conditions;
 	conditions.push_back(
 	    SemanticCumulativeWindow(cumulative, ColumnRef(CUMULATIVE_DATE_COLUMN), ColumnRef(CUMULATIVE_ANCHOR_COLUMN)));
-	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, ColumnRef(CUMULATIVE_ANCHOR_COLUMN),
-	                             ColumnRef(CUMULATIVE_BOUND_COLUMN)));
+	if (!spine) {
+		conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, ColumnRef(CUMULATIVE_ANCHOR_COLUMN),
+		                             ColumnRef(CUMULATIVE_BOUND_COLUMN)));
+	}
 	return AndAll(std::move(conditions));
 }
 
@@ -293,9 +300,22 @@ void BoundRowsByAnchors(const SemanticCumulative &cumulative, SemanticCumulative
 	parts.rows->where_clause = AndAll(std::move(where));
 }
 
-//! The time spine's anchors: every day (period start, for a grain) from the dated rows' minimum to their maximum
-//! (SELECT CAST(unnest(generate_series(lo, hi, step)) AS DATE) FROM (SELECT min(c) lo, max(c) hi FROM dated))
-unique_ptr<QueryNode> SpineAnchors(const SemanticCumulative &cumulative) {
+//! `expr` with the anchor read as column `column`
+unique_ptr<ParsedExpression> ReadAnchorAs(const ParsedExpression &expr, const string &column) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return ColumnRef(column);
+	}
+	auto result = expr.Copy();
+	ParsedExpressionIterator::EnumerateChildren(
+	    *result, [&](unique_ptr<ParsedExpression> &child) { child = ReadAnchorAs(*child, column); });
+	return result;
+}
+
+//! The time spine's anchors: every day (period start, for a grain) from the dated rows' first date to the end of the
+//! last date's periods that the query groups by, within a year
+//! (SELECT t FROM generate_series(lo, hi + INTERVAL 1 YEAR, step) WHERE t <= hi OR <t groups with hi>)
+unique_ptr<QueryNode> SpineAnchors(const SemanticCumulative &cumulative,
+                                   const vector<unique_ptr<ParsedExpression>> &dimensions) {
 	auto bound = [](const string &aggregate, const string &alias) {
 		vector<unique_ptr<ParsedExpression>> arguments;
 		arguments.push_back(ColumnRef(CUMULATIVE_DATE_COLUMN));
@@ -307,9 +327,16 @@ unique_ptr<QueryNode> SpineAnchors(const SemanticCumulative &cumulative) {
 	bounds->select_list.push_back(bound("min", "lo"));
 	bounds->select_list.push_back(bound("max", "hi"));
 	bounds->from_table = CteRef(DATED_CTE);
+	auto last = ColumnRef("hi");
+	if (!dimensions.empty()) {
+		vector<unique_ptr<ParsedExpression>> sum;
+		sum.push_back(std::move(last));
+		sum.push_back(ConstantExpression::FromValue(Value::INTERVAL(12, 0, 0)));
+		last = Call("+", std::move(sum), true);
+	}
 	vector<unique_ptr<ParsedExpression>> series;
 	series.push_back(ColumnRef("lo"));
-	series.push_back(ColumnRef("hi"));
+	series.push_back(std::move(last));
 	auto grain = cumulative.spine_grain.empty() ? string("day") : cumulative.spine_grain;
 	series.push_back(ConstantExpression::FromValue(Value("1 " + grain).DefaultCastAs(LogicalType::INTERVAL)));
 	vector<unique_ptr<ParsedExpression>> unnest;
@@ -320,14 +347,32 @@ unique_ptr<QueryNode> SpineAnchors(const SemanticCumulative &cumulative) {
 	node->select_list.push_back(std::move(day));
 	node->from_table = MakeSubqueryRef(std::move(bounds), "__sv_bounds");
 	node->where_clause = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, ColumnRef("lo"));
-	return std::move(node);
+	if (dimensions.empty()) {
+		return std::move(node);
+	}
+	node->select_list.push_back(ColumnRef("hi"));
+	vector<unique_ptr<ParsedExpression>> same_period;
+	for (auto &dimension : dimensions) {
+		same_period.push_back(
+		    Compare(ExpressionType::COMPARE_NOT_DISTINCT_FROM, dimension->Copy(), ReadAnchorAs(*dimension, "hi")));
+	}
+	vector<unique_ptr<ParsedExpression>> kept;
+	kept.push_back(
+	    Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, ColumnRef(CUMULATIVE_ANCHOR_COLUMN), ColumnRef("hi")));
+	kept.push_back(AndAll(std::move(same_period)));
+	auto result = make_uniq<SelectNode>();
+	result->select_list.push_back(ColumnRef(CUMULATIVE_ANCHOR_COLUMN));
+	result->from_table = MakeSubqueryRef(std::move(node), "__sv_series");
+	result->where_clause = OrAll(std::move(kept));
+	return std::move(result);
 }
 
 //! The anchor dates: SELECT DISTINCT c AS __sv_t FROM <c's table> WHERE c IS NOT NULL, or the time spine's days
 unique_ptr<QueryNode> Anchors(const SemanticModel &model, SemanticAliasGenerator &aliases,
-                              optional_ptr<const SemanticTableSources> sources, const SemanticCumulative &cumulative) {
+                              optional_ptr<const SemanticTableSources> sources, const SemanticCumulative &cumulative,
+                              const vector<unique_ptr<ParsedExpression>> &dimensions) {
 	if (model.IsTimeSpine(cumulative.table)) {
-		return SpineAnchors(cumulative);
+		return SpineAnchors(cumulative, dimensions);
 	}
 	SemanticJoinScope scope(model, aliases, cumulative.table, {}, aliases.NestedPrefix(), sources);
 	auto node = make_uniq<SelectNode>();
@@ -385,11 +430,17 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
 	    std::any_of(parts.dimensions.begin(), parts.dimensions.end(),
 	                [&](const unique_ptr<ParsedExpression> &dimension) { return dimension->Equals(*anchor); });
 	auto dimension_count = parts.dimensions.size();
+	vector<unique_ptr<ParsedExpression>> anchor_dimensions;
+	for (auto &dimension : parts.dimensions) {
+		if (!dimension->IsScalar() && ReadsOnlyAnchor(*dimension)) {
+			anchor_dimensions.push_back(dimension->Copy());
+		}
+	}
 	auto value_count = parts.aggregates.size();
 	// stage 2: the pre-aggregated or raw rows, with the latest date
-	auto dated = PreAggregate(context, parts);
+	auto dated = PreAggregate(context, parts, !spine);
 	if (!dated) {
-		dated = BoundRows(std::move(parts.rows));
+		dated = BoundRows(std::move(parts.rows), !spine);
 	}
 	// stage 3: joined to the anchors whose window holds their date. The time spine's anchors read the dated rows
 	// too, which are then materialized so that the fact table is scanned once.
@@ -397,7 +448,7 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
 	join->type = JoinType::INNER;
 	join->left = CteRef(DATED_CTE);
 	join->right = CteRef(ANCHORS_CTE);
-	join->condition = AnchorJoinCondition(cumulative);
+	join->condition = AnchorJoinCondition(cumulative, spine);
 	// stage 4: per dimension tuple and anchor
 	auto anchored = make_uniq<SelectNode>();
 	for (idx_t d = 0; d < dimension_count; d++) {
@@ -413,7 +464,8 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
 	}
 	anchored->where_clause = std::move(parts.anchor_where);
 	anchored->from_table = std::move(join);
-	auto anchors = Cte(Anchors(model, aliases, sources, cumulative), CTEMaterialize::CTE_MATERIALIZE_NEVER);
+	auto anchors =
+	    Cte(Anchors(model, aliases, sources, cumulative, anchor_dimensions), CTEMaterialize::CTE_MATERIALIZE_NEVER);
 	// a CTE reads only the CTEs before it, and the bounded rows read the anchors
 	if (spine) {
 		anchored->cte_map.map.insert(DATED_CTE, Cte(std::move(dated), CTEMaterialize::CTE_MATERIALIZE_ALWAYS));

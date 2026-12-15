@@ -643,7 +643,9 @@ anchors are its period starts and each row counts for its period, as MetricFlow 
 
 - Anchors are the dates of the dimension's table that have rows in their window, up to the latest date of the
   metric's rows (after the query's other `WHERE` conditions). A metric `FILTER` does not remove anchors: a filtered
-  metric is 0 or NULL where its window only holds filtered-out rows.
+  metric is 0 or NULL where its window only holds filtered-out rows. Over the built-in time spine, the groups that hold
+  that latest date run to their period's end (a year's `LAST` reads its last day whose window holds rows), and no group
+  starts after it.
 - At a coarser grain (`metric_time.month`) or without a time dimension, the value is the one at each group's last anchor
   (`LAST`, the default: month-end month-to-date), its first anchor (`FIRST`), or the average over its anchors
   (`AVERAGE`, for metrics computed from a single aggregate). MetricFlow's `period_agg` defaults to `first`.
@@ -658,7 +660,7 @@ anchors are its period starts and each row counts for its period, as MetricFlow 
   running total or to-date window joins each value to every later one, which grows quadratically. Use `metric_time.day`,
   or another day-grain dimension, for those windows. Over the built-in time spine, anchors are every day (or period
   start, for a grain) from the rows' earliest date to their latest, so a gap inside that range does not drop a running
-  total.
+  total. Periods longer than a year (a custom dimension of `metric_time`) are cut after their first year.
 
 ### Time-dependent and range relationships
 
