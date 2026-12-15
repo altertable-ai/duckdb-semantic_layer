@@ -525,8 +525,8 @@ private:
 			for (auto *dimension : dimensions) {
 				dimension_exprs.push_back(dimension->resolved.get());
 			}
-			auto read =
-			    options.materializations->Find(block.key, block.atoms, atoms, dimension_exprs, spec.where.get());
+			auto read = options.materializations->Find(block.key, block.atoms, atoms, dimension_exprs, spec.where.get(),
+			                                           compiler, aliases);
 			if (read) {
 				return BuildMaterializedBlock(block, tag, *read);
 			}
@@ -839,6 +839,7 @@ unique_ptr<SelectStatement> SemanticQueryCompiler::Compile(const SemanticQuerySp
 	SplitItems(spec, dimensions, facts, metrics, row_tables);
 	SemanticAliasGenerator aliases;
 	SemanticExpressionCompiler compiler(model, analyzer);
+	compiler.SetMaterializations(options.materializations);
 	if (!metrics.empty()) {
 		return MetricQueryCompiler(model, analyzer, compiler, aliases, spec, dimensions, metrics, options).Compile();
 	}

@@ -90,16 +90,24 @@ struct SemanticMaterializedRead {
 	vector<unique_ptr<ParsedExpression>> aggregates;
 };
 
-//! Materializations a query may read blocks from (semantic_materialization.hpp)
+//! Materializations a query may read blocks from (semantic_materialization.hpp). Expressions a materialization does
+//! not store, of tables joined back to the stored rows, are compiled with `compiler` (aliases from `aliases`).
 class SemanticMaterializationProvider {
 public:
 	virtual ~SemanticMaterializationProvider() = default;
 	//! A fresh materialization holding `atoms` (all of block `block`) at a grain from which `dimensions` and `where`
 	//! can be computed; nullptr when there is none
-	virtual unique_ptr<SemanticMaterializedRead> Find(const SemanticBlockKey &block, const vector<idx_t> &atoms,
-	                                                  const vector<SemanticAtom> &all_atoms,
-	                                                  const vector<const ParsedExpression *> &dimensions,
-	                                                  optional_ptr<const ParsedExpression> where) = 0;
+	virtual unique_ptr<SemanticMaterializedRead>
+	Find(const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
+	     const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where,
+	     SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) = 0;
+	//! A fresh materialization holding `atom`, a child aggregation (aggregating the rows of atom.home that belong to a
+	//! row of another table), at a grain from which one of the `keys` alternatives (row-level expressions identifying
+	//! that row) can be computed. The read's dimensions are the keys, its only aggregate the atom rolled up.
+	virtual unique_ptr<SemanticMaterializedRead> FindChild(const SemanticAtom &atom,
+	                                                       const vector<vector<unique_ptr<ParsedExpression>>> &keys,
+	                                                       SemanticExpressionCompiler &compiler,
+	                                                       SemanticAliasGenerator &aliases) = 0;
 };
 
 //! Extra row filter of a state query, built in its block's scope from its compiled dimensions

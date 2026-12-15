@@ -60,6 +60,9 @@ struct SemanticRelationship {
 	//! The "one" side (primary / unique key side)
 	idx_t to_table;
 	vector<string> from_columns;
+	//! Per entry of from_columns: the dimension or fact of from_table it names instead of a column (a name that is not
+	//! a column of the table), or INVALID_INDEX for a column. Joins compare the member's value with the key.
+	vector<idx_t> from_members;
 	vector<string> to_columns;
 	//! from_columns form a key of from_table: the relationship can be traversed in both directions
 	bool one_to_one = false;
@@ -70,6 +73,16 @@ struct SemanticRelationship {
 	//! Generated from TIME (...): its table's default path to the time spine. When several paths reach a table,
 	//! TryPath prefers the one through a default relationship.
 	bool is_default = false;
+
+	//! Whether a referencing key is a dimension or fact rather than a column
+	bool KeyedByMember() const {
+		for (auto member : from_members) {
+			if (member != DConstants::INVALID_INDEX) {
+				return true;
+			}
+		}
+		return false;
+	}
 };
 
 //! A traversal step of the relationship graph

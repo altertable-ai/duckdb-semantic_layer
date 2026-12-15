@@ -9,6 +9,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_offsets.hpp"
+#include "semantic_query_compiler.hpp"
 #include "semantic_transforms.hpp"
 
 namespace duckdb {
@@ -145,6 +146,9 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 		    "is not supported",
 		    what, model.tables[atom.home].name, rel.name);
 	}
+	if (auto materialized = MaterializedChildAggregate(atom, context, outer, path)) {
+		return materialized;
+	}
 	auto inner = outer.Nested(atom.home, context);
 	auto node = make_uniq<SelectNode>();
 	node->select_list.push_back(Aggregate(atom, inner, what));
@@ -157,15 +161,18 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 	vector<unique_ptr<ParsedExpression>> conditions;
 	vector<unique_ptr<ParsedExpression>> missing;
 	for (idx_t c = 0; c < inner_columns.size(); c++) {
-		conditions.push_back(Compare(ExpressionType::COMPARE_EQUAL, ColumnRef(inner_columns[c], inner_alias),
-		                             ColumnRef(outer_columns[c], outer_alias)));
+		// the referencing side may be keyed by a member (never traversed in reverse)
+		auto inner_key = last.reversed ? ColumnRef(inner_columns[c], inner_alias) : inner.ReferencingKey(rel, c);
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_EQUAL, std::move(inner_key), ColumnRef(outer_columns[c], outer_alias)));
 		missing.push_back(
 		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, ColumnRef(outer_columns[c], outer_alias)));
 	}
 	node->where_clause = AndAll(std::move(conditions));
 	node->from_table = inner.BuildFrom();
 	if (auto dependencies = outer.Dependencies()) {
-		if (dependencies->in_dimension || outer.Depth() > 0 || path.size() != 1 || !inner.ReadsOnlyBase()) {
+		if (dependencies->in_dimension || outer.Depth() > 0 || path.size() != 1 || !inner.ReadsOnlyBase() ||
+		    rel.KeyedByMember()) {
 			dependencies->Unsupported(
 			    "a metric aggregates rows of logical table \"" + model.tables[atom.home].name +
 			    "\" in a way incremental refresh does not follow (only aggregations of the columns of a table "
@@ -182,6 +189,70 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 		}
 	}
 	// a row without a `context` row (an orphan, through a LEFT JOIN) has no aggregation, rather than an empty one
+	auto result = make_uniq<CaseExpression>();
+	CaseCheck check;
+	check.when_expr = OrAll(std::move(missing));
+	check.then_expr = make_uniq<ConstantExpression>(Literal::Null());
+	result->CaseChecksMutable().push_back(std::move(check));
+	result->ElseMutable() = MakeScalarSubquery(std::move(node));
+	return std::move(result);
+}
+
+//! Whether `expr` aggregates or reads a metric (nested in an aggregate's arguments, FILTER or ORDER BY)
+static bool ReadsAggregate(SemanticAnalyzer &analyzer, const FunctionExpression &aggregate) {
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    aggregate, [&](const ParsedExpression &child) { found = found || analyzer.ContainsAggregateOrMetric(child); });
+	return found;
+}
+
+unique_ptr<ParsedExpression> SemanticExpressionCompiler::MaterializedChildAggregate(const SemanticAtom &atom,
+                                                                                    idx_t context,
+                                                                                    SemanticJoinScope &outer,
+                                                                                    const vector<SemanticEdge> &path) {
+	// a query (not a materialization being built), aggregating the child's rows directly
+	if (!materializations || outer.Dependencies() ||
+	    atom.aggregate->GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    ReadsAggregate(analyzer, atom.aggregate->Cast<FunctionExpression>())) {
+		return nullptr;
+	}
+	auto &last = path.back();
+	auto &rel = model.relationships[last.relationship];
+	auto source = path.size() >= 2 ? path[path.size() - 2].target : atom.home;
+	// the row of `context` is identified by the last hop's key: its referencing side (rows of `source`), or its
+	// referenced side (columns of `context`)
+	vector<vector<unique_ptr<ParsedExpression>>> keys(2);
+	vector<unique_ptr<ParsedExpression>> outer_keys;
+	auto outer_alias = outer.Ensure(context);
+	for (idx_t c = 0; c < rel.to_columns.size(); c++) {
+		if (last.reversed) {
+			keys[0].push_back(SemanticMarkers::Column(source, rel.to_columns[c]));
+			keys[1].push_back(SemanticMarkers::Column(context, rel.from_columns[c]));
+			outer_keys.push_back(ColumnRef(rel.from_columns[c], outer_alias));
+		} else {
+			auto member = rel.from_members.empty() ? DConstants::INVALID_INDEX : rel.from_members[c];
+			keys[0].push_back(member == DConstants::INVALID_INDEX ? SemanticMarkers::Column(source, rel.from_columns[c])
+			                                                      : SemanticMarkers::Member(member));
+			keys[1].push_back(SemanticMarkers::Column(context, rel.to_columns[c]));
+			outer_keys.push_back(ColumnRef(rel.to_columns[c], outer_alias));
+		}
+	}
+	auto read = materializations->FindChild(atom, keys, *this, outer.Aliases());
+	if (!read) {
+		return nullptr;
+	}
+	// (SELECT <rolled-up state> FROM <stored rows> WHERE <key> = <the outer row's key>)
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(std::move(read->aggregates[0]));
+	node->from_table = std::move(read->table);
+	vector<unique_ptr<ParsedExpression>> conditions;
+	vector<unique_ptr<ParsedExpression>> missing;
+	for (idx_t c = 0; c < outer_keys.size(); c++) {
+		missing.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, outer_keys[c]->Copy()));
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_EQUAL, std::move(read->dimensions[c]), std::move(outer_keys[c])));
+	}
+	node->where_clause = AndAll(std::move(conditions));
 	auto result = make_uniq<CaseExpression>();
 	CaseCheck check;
 	check.when_expr = OrAll(std::move(missing));

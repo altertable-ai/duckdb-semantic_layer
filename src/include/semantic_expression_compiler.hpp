@@ -22,10 +22,16 @@ public:
 	}
 };
 
+class SemanticMaterializationProvider;
+
 class SemanticExpressionCompiler {
 public:
 	SemanticExpressionCompiler(const SemanticModel &model, SemanticAnalyzer &analyzer)
 	    : model(model), analyzer(analyzer) {
+	}
+	//! Materializations child aggregations of a query may be read from (null: always from the sources)
+	void SetMaterializations(SemanticMaterializationProvider *provider) {
+		materializations = provider;
 	}
 	//! A row-level expression, evaluated per row of `scope`'s base in the row context of `context_table`
 	unique_ptr<ParsedExpression> Row(const ParsedExpression &expr, SemanticJoinScope &scope, idx_t context_table,
@@ -59,8 +65,13 @@ private:
 	void CheckNoMetricArgument(const FunctionExpression &aggregate, const string &what);
 	unique_ptr<ParsedExpression> ChildAggregate(const SemanticAtom &atom, idx_t context, SemanticJoinScope &outer,
 	                                            const string &what);
+	//! The child aggregation read from a materialization, or null
+	unique_ptr<ParsedExpression> MaterializedChildAggregate(const SemanticAtom &atom, idx_t context,
+	                                                        SemanticJoinScope &outer, const vector<SemanticEdge> &path);
+
 	const SemanticModel &model;
 	SemanticAnalyzer &analyzer;
+	SemanticMaterializationProvider *materializations = nullptr;
 };
 
 } // namespace duckdb

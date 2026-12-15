@@ -4,7 +4,9 @@
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "semantic_ast_helpers.hpp"
+#include "semantic_markers.hpp"
 #include "semantic_time_spine.hpp"
 
 namespace duckdb {
@@ -61,7 +63,15 @@ string SemanticJoinScope::Ensure(idx_t table) {
 			throw InternalException("semantic view time spine \"%s\" must not be joined", model.tables[table].name);
 		}
 		if (present.insert(edge.target).second) {
-			joins.push_back(Joined {edge.target, edge, current});
+			Joined join {edge.target, edge, current, {}};
+			if (!edge.reversed && rel.KeyedByMember()) {
+				// the key's own joins come first
+				for (idx_t c = 0; c < rel.from_columns.size(); c++) {
+					join.member_keys.push_back(
+					    rel.from_members[c] == DConstants::INVALID_INDEX ? nullptr : ReferencingKey(rel, c));
+				}
+			}
+			joins.push_back(std::move(join));
 		}
 		current = edge.target;
 	}
@@ -83,6 +93,32 @@ unique_ptr<ParsedExpression> SemanticJoinScope::ColumnReference(idx_t table, con
 		}
 	}
 	return ColumnRef(column, Ensure(table));
+}
+
+unique_ptr<ParsedExpression> SemanticJoinScope::ReferencingKey(const SemanticRelationship &rel, idx_t c) {
+	auto member = rel.from_members.empty() ? DConstants::INVALID_INDEX : rel.from_members[c];
+	if (member == DConstants::INVALID_INDEX) {
+		return ColumnRef(rel.from_columns[c], Ensure(rel.from_table));
+	}
+	return RowValue(*SemanticMarkers::Member(member), rel.from_table);
+}
+
+unique_ptr<ParsedExpression> SemanticJoinScope::RowValue(const ParsedExpression &expr, idx_t context) {
+	auto ref = SemanticMarkers::Classify(expr);
+	unique_ptr<ParsedExpression> result;
+	if (ref.Is(SemanticRefKind::COLUMN)) {
+		result = ColumnReference(ref.index, ref.column, model.TimeReader(context));
+	} else if (ref.Is(SemanticRefKind::MEMBER)) {
+		auto &member = model.members[ref.index];
+		result = RowValue(*member.resolved, member.table);
+	} else {
+		result = expr.Copy();
+		ParsedExpressionIterator::EnumerateChildren(
+		    *result, [&](unique_ptr<ParsedExpression> &child) { child = RowValue(*child, context); });
+		return result;
+	}
+	result->SetAlias(expr.GetAlias());
+	return result;
 }
 
 unique_ptr<ParsedExpression> SemanticJoinScope::TimeColumn(idx_t spine, idx_t reader) {
@@ -141,8 +177,11 @@ unique_ptr<TableRef> SemanticJoinScope::BuildFrom() const {
 			// ASOF: the latest row of the referenced table at or before the referencing value
 			auto comparison =
 			    c == rel.asof_index ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_EQUAL;
-			conditions.push_back(Compare(comparison, ColumnRef(parent_columns[c], AliasOf(join.parent_table)),
-			                             ColumnRef(child_columns[c], AliasOf(join.table))));
+			auto parent = c < join.member_keys.size() && join.member_keys[c]
+			                  ? join.member_keys[c]->Copy()
+			                  : ColumnRef(parent_columns[c], AliasOf(join.parent_table));
+			conditions.push_back(
+			    Compare(comparison, std::move(parent), ColumnRef(child_columns[c], AliasOf(join.table))));
 		}
 		auto join_ref =
 		    make_uniq<JoinRef>(rel.asof_index != DConstants::INVALID_INDEX ? JoinRefType::ASOF : JoinRefType::REGULAR);

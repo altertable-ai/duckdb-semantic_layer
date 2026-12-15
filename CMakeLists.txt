@@ -32,6 +32,7 @@ set(EXTENSION_SOURCES
     src/semantic_join_scope.cpp
     src/semantic_markers.cpp
     src/semantic_materialization.cpp
+    src/semantic_materialization_reads.cpp
     src/semantic_materialization_storage.cpp
     src/semantic_materialization_ddl.cpp
     src/semantic_materialization_refresh.cpp

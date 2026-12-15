@@ -23,9 +23,17 @@ string SemanticAggregateKindToString(SemanticAggregateKind kind) {
 		return "MIN";
 	case SemanticAggregateKind::MAX:
 		return "MAX";
+	case SemanticAggregateKind::MIN_BY:
+		return "ARG_MIN";
+	case SemanticAggregateKind::MAX_BY:
+		return "ARG_MAX";
 	default:
 		return "OPAQUE";
 	}
+}
+
+bool SemanticAggregateKindMerges(SemanticAggregateKind kind) {
+	return kind != SemanticAggregateKind::OPAQUE;
 }
 
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type) {
@@ -36,6 +44,15 @@ SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, co
 	auto name = StringUtil::Lower(function.FunctionName().GetIdentifierName());
 	if (name == "count_star" && ArgumentCount(function) == 0) {
 		return SemanticAggregateKind::COUNT;
+	}
+	if (ArgumentCount(function) == 2) {
+		// arg_min(v, k): the v of the row with the smallest k, among the rows where neither is NULL
+		if (name == "arg_min" || name == "argmin" || name == "min_by") {
+			return SemanticAggregateKind::MIN_BY;
+		}
+		if (name == "arg_max" || name == "argmax" || name == "max_by") {
+			return SemanticAggregateKind::MAX_BY;
+		}
 	}
 	if (ArgumentCount(function) != 1) {
 		return SemanticAggregateKind::OPAQUE;
@@ -70,6 +87,9 @@ vector<string> SemanticMaterializedAtom::StateColumns() const {
 		return {prefix + "_min"};
 	case SemanticAggregateKind::MAX:
 		return {prefix + "_max"};
+	case SemanticAggregateKind::MIN_BY:
+	case SemanticAggregateKind::MAX_BY:
+		return {prefix + "_val", prefix + "_key"};
 	default:
 		return {prefix + "_val"};
 	}
@@ -96,6 +116,21 @@ vector<unique_ptr<ParsedExpression>> SemanticStateExpressions(const SemanticMate
 		result.push_back(over_argument("sum"));
 		result.push_back(over_argument("count"));
 		break;
+	case SemanticAggregateKind::MIN_BY:
+	case SemanticAggregateKind::MAX_BY: {
+		// the value, and the extreme key of the rows arg_min considers: those where neither argument is NULL
+		result.push_back(compiled.Copy());
+		auto key = Call(atom.kind == SemanticAggregateKind::MIN_BY ? "min" : "max", Argument(compiled, 1).Copy());
+		vector<unique_ptr<ParsedExpression>> conditions;
+		if (compiled.Filter()) {
+			conditions.push_back(compiled.Filter()->Copy());
+		}
+		conditions.push_back(
+		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, Argument(compiled, 0).Copy()));
+		key->Cast<FunctionExpression>().FilterMutable() = AndAll(std::move(conditions));
+		result.push_back(std::move(key));
+		break;
+	}
 	default:
 		result.push_back(compiled.Copy());
 		break;
@@ -140,6 +175,14 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 	case SemanticAggregateKind::MAX:
 		result = Call("max", column("_max"));
 		break;
+	case SemanticAggregateKind::MIN_BY:
+	case SemanticAggregateKind::MAX_BY: {
+		vector<unique_ptr<ParsedExpression>> children;
+		children.push_back(column("_val"));
+		children.push_back(column("_key"));
+		result = Call(atom.kind == SemanticAggregateKind::MIN_BY ? "arg_min" : "arg_max", std::move(children));
+		break;
+	}
 	default:
 		result = Call("any_value", column("_val"));
 		break;
@@ -184,6 +227,30 @@ SemanticAggregateMaintenance PlanSemanticAggregateMaintenance(const SemanticMate
 		                     columns[0]);
 		plan.updates.push_back(columns[0] + " = " + merge + "(__sv_m." + columns[0] + ", __sv_d." + columns[0] + ")");
 		plan.inserts.push_back("__sv_d." + columns[0]);
+		plan.recompute = SemanticRecompute::DELETIONS;
+		break;
+	}
+	case SemanticAggregateKind::MIN_BY:
+	case SemanticAggregateKind::MAX_BY: {
+		auto is_min = atom.kind == SemanticAggregateKind::MIN_BY;
+		auto &value = columns[0];
+		auto &key = columns[1];
+		auto inserted = [](const string &column) {
+			return "CASE WHEN __sv_sign > 0 THEN " + column + " END";
+		};
+		plan.delta.push_back(string(is_min ? "arg_min" : "arg_max") + "(" + inserted(value) + ", " + inserted(key) +
+		                     ") AS " + value);
+		plan.delta.push_back(string(is_min ? "min" : "max") + "(CASE WHEN __sv_sign > 0 AND " + value +
+		                     " IS NOT NULL THEN " + key + " END) AS " + key);
+		// SET expressions read the stored row as it was: the value follows the key it is compared with
+		auto better = "__sv_d." + key + " IS NOT NULL AND (__sv_m." + key + " IS NULL OR __sv_d." + key +
+		              (is_min ? " < " : " > ") + "__sv_m." + key + ")";
+		plan.updates.push_back(value + " = CASE WHEN " + better + " THEN __sv_d." + value + " ELSE __sv_m." + value +
+		                       " END");
+		plan.updates.push_back(key + " = " + (is_min ? "least" : "greatest") + "(__sv_m." + key + ", __sv_d." + key +
+		                       ")");
+		plan.inserts.push_back("__sv_d." + value);
+		plan.inserts.push_back("__sv_d." + key);
 		plan.recompute = SemanticRecompute::DELETIONS;
 		break;
 	}

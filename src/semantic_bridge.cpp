@@ -17,7 +17,7 @@ bool SemanticBridgeResolver::PathFrom(idx_t from, idx_t to, const vector<idx_t> 
 
 bool SemanticBridgeResolver::IsSpecialJoin(const SemanticEdge &edge) const {
 	auto &rel = model.relationships[edge.relationship];
-	return rel.asof_index != DConstants::INVALID_INDEX || rel.is_range;
+	return rel.asof_index != DConstants::INVALID_INDEX || rel.is_range || rel.KeyedByMember();
 }
 
 static bool SameEdge(const SemanticEdge &a, const SemanticEdge &b) {

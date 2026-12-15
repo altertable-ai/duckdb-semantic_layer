@@ -37,6 +37,10 @@ enum class SemanticAggregateKind : uint8_t {
 	//! state: min / max; inserts are merged, groups that lose rows are recomputed
 	MIN,
 	MAX,
+	//! state: the aggregate (arg_min(v, k)) and the extreme ordering key of the rows it considers (v and k not NULL);
+	//! inserts are merged, groups that lose rows are recomputed
+	MIN_BY,
+	MAX_BY,
 	//! any other aggregate (DISTINCT, ORDER BY, median, ...): stored as is, cannot be rolled up, recomputed per group
 	OPAQUE
 };
@@ -173,11 +177,25 @@ void ApplySemanticMaterializationChange(ClientContext &context, const shared_ptr
 //! Brings a materialization up to date; returns a description of what was done
 string RefreshSemanticMaterialization(ClientContext &context, const SemanticModel &model,
                                       const SemanticMaterialization &materialization, SemanticRefreshMode mode);
+//! Rows inserted into the home table of a block since the snapshot the materialization is correct at: a query reads
+//! the stored states merged with those of the inserted rows (DuckLake snapshots `from` + 1 to `to`)
+struct SemanticMaterializationTail {
+	string catalog;
+	string schema;
+	string table;
+	idx_t from;
+	idx_t to;
+};
+
 //! Whether a materialization can currently answer queries, and why not
 struct SemanticMaterializationStatus {
 	bool usable = false;
 	string reason;
+	//! Per block (index) read with the rows inserted since its snapshot
+	map<idx_t, SemanticMaterializationTail> tails;
 };
+//! Whether an aggregate's state merges the states of other rows (then inserted rows can be merged at query time)
+bool SemanticAggregateKindMerges(SemanticAggregateKind kind);
 SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, const SemanticModel &model,
                                                        const SemanticMaterialization &materialization);
 
@@ -186,10 +204,14 @@ class SemanticMaterializationMatcher : public SemanticMaterializationProvider {
 public:
 	SemanticMaterializationMatcher(ClientContext &context, const SemanticModel &model);
 
-	unique_ptr<SemanticMaterializedRead> Find(const SemanticBlockKey &block, const vector<idx_t> &atoms,
-	                                          const vector<SemanticAtom> &all_atoms,
-	                                          const vector<const ParsedExpression *> &dimensions,
-	                                          optional_ptr<const ParsedExpression> where) override;
+	unique_ptr<SemanticMaterializedRead>
+	Find(const SemanticBlockKey &block, const vector<idx_t> &atoms, const vector<SemanticAtom> &all_atoms,
+	     const vector<const ParsedExpression *> &dimensions, optional_ptr<const ParsedExpression> where,
+	     SemanticExpressionCompiler &compiler, SemanticAliasGenerator &aliases) override;
+	unique_ptr<SemanticMaterializedRead> FindChild(const SemanticAtom &atom,
+	                                               const vector<vector<unique_ptr<ParsedExpression>>> &keys,
+	                                               SemanticExpressionCompiler &compiler,
+	                                               SemanticAliasGenerator &aliases) override;
 
 	//! Whether a block of the query was read from a materialization
 	bool UsedMaterialization() const {
@@ -197,13 +219,18 @@ public:
 	}
 
 private:
-	bool IsUsable(const SemanticMaterialization &materialization);
+	//! The materialization's status, checked once per query
+	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
+	//! The materializations, the coarsest first: they have the fewest groups to aggregate
+	vector<shared_ptr<SemanticMaterialization>> Candidates() const;
+	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail)
+	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias);
 
 	ClientContext &context;
 	const SemanticModel &model;
 	bool enabled;
 	bool used = false;
-	map<const SemanticMaterialization *, bool> usable_cache;
+	map<const SemanticMaterialization *, SemanticMaterializationStatus> status_cache;
 };
 
 //! The extension setting that enables reading materializations

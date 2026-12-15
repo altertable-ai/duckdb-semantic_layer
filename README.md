@@ -243,6 +243,22 @@ A relationship is a many-to-one (or one-to-one) foreign key. The referenced colu
 table's primary key, or to its only unique key. Unnamed relationships get a generated name (`<from>_to_<to>`). See
 [advanced modeling](#advanced-modeling) for `ASOF` and range relationships.
 
+A referencing name that is not a column of the table names one of its dimensions or facts: the key is then computed
+(columns win over members of the same name). This models a foreign key that only exists after a lookup, such as the
+identity of an event resolved through identity merges:
+
+```sql
+RELATIONSHIPS (
+  events (distinct_id)  REFERENCES overrides,    -- the latest override of each distinct_id
+  events (identity_key) REFERENCES identities)
+DIMENSIONS (
+  events.identity_key AS COALESCE(overrides.identity_uuid, events.identity_uuid))
+```
+
+The dimension must be a row-level expression (no aggregates, window functions or subqueries) that does not read
+through the relationship it keys. Such a relationship cannot be `ASOF`, a range or a `TIME` relationship, is never
+one-to-one, and cannot connect a many-to-many bridge.
+
 ### Facts, dimensions and metrics
 
 ```sql
@@ -694,7 +710,9 @@ SHOW SEMANTIC MATERIALIZATIONS [LIKE '<pattern>'] [IN <view>]
 DuckDB database, file or in-memory, or DuckLake catalog; `IN lake.analytics` also picks the schema). Each row is a
 group of the materialization's dimensions and holds the *state* of every aggregate rather than its final value, so
 that coarser queries and incremental refreshes stay exact: `SUM` stores a sum and a count, `AVG` a sum and a count,
-`COUNT` a count, `MIN` / `MAX` the extreme value, plus the number of rows of the group. Other aggregates
+`COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
+its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
+rows of the group. Other aggregates
 (`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. Physical table names include a persisted allocation ID,
 so identically named views in different schemas or databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
@@ -705,16 +723,53 @@ its aggregates, the query's dimensions and `WHERE` clause can be computed from t
 rolls the stored groups up (`SUM` of sums, sum of sums divided by sum of counts for `AVG`, ...); aggregates stored as
 they are only answer queries at the materialization's own grain. When several materializations qualify, the one with
 the fewest dimensions (the fewest groups to aggregate) is read. Derived metrics combine blocks read from
-materializations and blocks computed from the sources. `semantic_view_sql()` shows which tables a query reads, and
+materializations and blocks computed from the sources.
+
+**Joining tables back.** A materialization storing a relationship's key (its referencing columns or dimension, or the
+referenced key) also serves the dimensions of the referenced table and of the tables it references: they are joined to
+the stored rows when reading, and the groups rolled up. The referenced tables are not sources of the materialization,
+so their changes neither make it stale nor need a refresh:
+
+```sql
+ALTER SEMANTIC VIEW sales ADD MATERIALIZATION by_customer
+  AS DIMENSIONS orders.customer_id METRICS lines.revenue;
+-- read from by_customer, joined to the customers when reading
+SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segment;
+```
+
+**Aggregating dimensions and facts.** A dimension or fact aggregating the rows of a table that references its own
+(`customers.first_order_at AS MIN(orders.order_date)`) is read from a materialization storing the same aggregate over
+that table, as a metric or as an ad-hoc aggregate of its `METRICS`, at a grain from which the relationship's key can be
+computed (possibly through tables joined back): the stored states are rolled up per key, instead of aggregating the
+source rows. This applies wherever the member is used: as a dimension, in `WHERE`, and as a dimension of another
+table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are only answer at the
+materialization's own grain (a `COUNT(DISTINCT ...)` of a customer without orders is 0).
+
+For example, first and last events per identity, with identity merges resolved when reading (the relationship keyed by
+a dimension above), and every source of the materialization a raw, append-only table:
+
+```sql
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events IN lake
+  AS DIMENSIONS events.distinct_id, events.stored_identity   -- immutable for each event
+     METRICS events.first_event_at, events.last_event_at, events.first_event;  -- MIN, MAX, arg_min
+-- identities.first_event_at AS MIN(events.timestamp) is read from it: a merge changes the result, not the table
+SELECT DATE_TRUNC('month', identities.first_event_at) AS cohort, AGG(identities.identity_count)
+FROM product_analytics GROUP BY ALL;
+``` `semantic_view_sql()` shows which tables a query reads, and
 `SET semantic_view_materializations = false` disables them.
 
 **Freshness.** Materializations of DuckLake tables record the snapshot they were built at; a query uses one only if
-none of its sources changed since (or within `MAX_STALENESS`, see below). DuckDB tables have no change tracking, so a
+none of its sources changed since (or within `MAX_STALENESS`, see below). When the only changes of a block's sources
+are rows inserted into its home table, and all its aggregates have mergeable states (all but those stored as they
+are), the block is read as its stored states merged with those of the inserted rows (read with
+`ducklake_table_insertions()` up to the snapshot current when the query is planned): exact results, at the cost of the
+rows inserted since the last refresh. Deletes, updates and changes of other sources make it stale until refreshed. DuckDB tables have no change tracking, so a
 materialization over them is used only when the semantic view sets `MAX_STALENESS` (seconds since its last refresh);
 otherwise queries read the sources. SQL subqueries can read sources outside the semantic model, and user-defined SQL
 macros can be replaced without changing any source snapshot. Materializations using either have unknown freshness
 and require `MAX_STALENESS` to be read. Prepared statements check freshness again at every execution.
-`SHOW SEMANTIC MATERIALIZATIONS` tells whether each materialization is usable and why not.
+`SHOW SEMANTIC MATERIALIZATIONS` tells whether each materialization is usable and why not (or that it is read with
+inserted rows).
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
@@ -742,7 +797,8 @@ metadata, reads their inserted and deleted rows since the last refresh (`ducklak
 
 A refresh falls back to a full rebuild (or fails in `INCREMENTAL` mode) when a source is not a DuckLake table, a
 dimension aggregates other rows, a metric uses a subquery, a replaceable SQL macro, or a nested aggregation of anything but the columns of a
-table directly referencing a table of the materialization, a join uses an `ASOF` or range relationship, the change
+table directly referencing a table of the materialization, a join uses an `ASOF` or range relationship or a
+relationship keyed by a dimension, the change
 history since the last refresh was expired, the definition of a source table changed (altered, dropped or
 re-created: changes to other tables do not matter), or the materialization's table is missing. Without source
 changes, a refresh does nothing. A failed refresh leaves the materialization as it was. Inserts cost about the number of new rows; deletes
@@ -769,6 +825,11 @@ database. Changes spanning multiple databases prepare all operations before comm
 
 Materializations cannot include semi-additive metrics, offset metrics (`OFFSET`), cumulative metrics (`CUMULATIVE`)
 or dimensions reached through a many-to-many bridge.
+
+Change tracking only follows DuckLake tables: a logical table defined as a view or a query (even over DuckLake tables)
+makes the materializations reading it untracked. Model lookups such as identity resolution as logical tables and
+relationships instead, so that the materialization stores only the raw tables and the lookups are joined back when
+reading.
 
 ## Managing and inspecting semantic views
 
@@ -817,7 +878,8 @@ optimizer, parallel hash joins and aggregates apply unchanged.
 5. Semi-additive metrics keep the last snapshot of every group before aggregating. Window function metrics run last,
    over the merged rows.
 6. Facts and dimensions that aggregate finer rows, and nested aggregates, become correlated scalar subqueries, which
-   DuckDB decorrelates into a hash aggregate and a join.
+   DuckDB decorrelates into a hash aggregate and a join. When a materialization stores the aggregate, the subquery reads
+   its rolled-up states instead of the finer rows.
 
 On a 100M-row fact table, the generated queries run within a few percent of equivalent hand-written SQL, and range
 relationships are about 9x faster than a hand-written range join. See [docs/benchmarks.md](docs/benchmarks.md).
@@ -922,6 +984,8 @@ SERVICE`, `AI_SQL_GENERATION`, `AI_QUESTION_CATEGORIZATION`, `AI_VERIFIED_QUERIE
   [dbt MetricFlow](https://docs.getdbt.com/docs/build/about-metricflow)'s time spine, cumulative metrics and offsets;
   adjacent string literals in DDL are concatenated. The query-time `time_shift()` and `cumulative()` functions and
   `AGG(<metric>) FILTER (WHERE ...)` are extensions too.
+- Relationships keyed by a dimension are an extension. Materializations also serve the dimensions of tables joined back
+  to their rows, aggregating dimensions and facts, and blocks whose home table only had rows inserted since.
 
 ## Contributing
 
