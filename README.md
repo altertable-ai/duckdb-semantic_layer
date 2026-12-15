@@ -806,6 +806,26 @@ MATERIALIZATIONS` tells why). Its `time_zone` column shows the zone (`UTC (japan
 for a materialization independent of the setting: `date_trunc('hour', timezone('UTC', ts))` is readable from every
 zone. A zone-dependent expression inside a subquery is not detected.
 
+**Time ranges.** A materialization storing a UTC bucket of a `TIMESTAMP WITH TIME ZONE` column of a block's table,
+`date_trunc('<minute | hour | day>', timezone('UTC', ts))` (directly or through a dimension defined as it), answers
+range filters on that column (or a dimension defined as it), which its stored dimensions cannot compute: `ts >= A`,
+`ts > A`, `ts < B`, `ts <= B`, flipped (`A <= ts`), or `ts BETWEEN A AND B`, with constant bounds (literals, strings
+read as instants of the session's zone, parameters), at most one lower and one upper bound, the other conjuncts of the
+`WHERE` clause computed from the stored dimensions as usual. Every aggregate of the block must have a mergeable state.
+
+```sql
+-- events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")), stored
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits
+  WHERE events."timestamp" >= '2026-01-02 10:30' AND events."timestamp" < '2026-03-29 22:00');
+```
+
+The buckets lying wholly inside the range are read from the stored rows (with the rows inserted since, when read with
+them), and the rows of the range in the partial buckets at its edges (10:30 to 11:00 above; none at the end, which is
+aligned) are aggregated from the sources into states with the same columns, filtered on `ts` alone so that DuckLake
+prunes their files; both are rolled up together. The edges are read from the sources as they are now, so within
+`MAX_STALENESS` they are fresher than the stored buckets. Buckets of other zones do not answer range filters: when
+clocks go back, a local hour spans two hours of instants.
+
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
 

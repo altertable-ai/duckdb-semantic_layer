@@ -27,6 +27,7 @@ namespace duckdb {
 
 class SemanticModel;
 class SemanticMaterialization;
+struct SemanticTimeRange;
 
 //! How the state of an aggregate is stored, rolled up to a coarser grain and maintained
 enum class SemanticAggregateKind : uint8_t {
@@ -239,8 +240,10 @@ private:
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);
-	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail)
-	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias);
+	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail).
+	//! With `range`, those of its whole buckets, and the states of the rows of its partial buckets from the sources.
+	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias,
+	                                optional_ptr<const SemanticTimeRange> range = nullptr);
 
 	ClientContext &context;
 	const SemanticModel &model;

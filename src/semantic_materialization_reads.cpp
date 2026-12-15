@@ -27,6 +27,7 @@
 #include "semantic_markers.hpp"
 #include "semantic_materialization.hpp"
 #include "semantic_materialization_internal.hpp"
+#include "semantic_time_buckets.hpp"
 
 namespace duckdb {
 
@@ -401,7 +402,51 @@ bool StoresChildAggregate(const SemanticAtom &stored, const SemanticAtom &atom) 
 struct StoredRead {
 	unique_ptr<StoredBlockScope> scope;
 	unique_ptr<SemanticMaterializedRead> read;
+	//! The stored time buckets of the block's rows, and the range filter of the query read at one of them (the whole
+	//! buckets from the stored rows, the partial ones from the sources), or null
+	vector<unique_ptr<SemanticTimeBucket>> buckets;
+	unique_ptr<SemanticTimeRange> range;
 };
+
+//! Reads `where` as a range filter on a column of the block's home table at a stored UTC bucket of it, the other
+//! conjuncts rewritten over the stored rows into result.read->where. Buckets of other zones are not read: their hours
+//! are not always contiguous instants (when clocks go back, the repeated hour starts before timezone(zone, h)).
+bool ReadRange(const SemanticModel &model, const ParsedExpression &where, const SemanticBlockKey &block,
+               const vector<unique_ptr<ParsedExpression>> &stored, StoredRead &result) {
+	for (idx_t d = 0; d < stored.size(); d++) {
+		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
+		if (bucket && SemanticMarkers::Classify(*bucket->ts).index == block.home &&
+		    StringUtil::CIEquals(bucket->zone, "UTC")) {
+			result.buckets.push_back(std::move(bucket));
+		}
+	}
+	if (result.buckets.empty()) {
+		return false;
+	}
+	vector<const ParsedExpression *> conjuncts;
+	SplitConjuncts(where, conjuncts);
+	vector<unique_ptr<ParsedExpression>> expanded;
+	for (auto *conjunct : conjuncts) {
+		expanded.push_back(ExpandMembers(model, *conjunct, block));
+	}
+	result.range = FindTimeRange(model, expanded, result.buckets);
+	if (!result.range) {
+		return false;
+	}
+	vector<unique_ptr<ParsedExpression>> rest;
+	for (idx_t c = 0; c < conjuncts.size(); c++) {
+		if (result.range->conjuncts.count(c)) {
+			continue;
+		}
+		auto rewritten = result.scope->Rewrite(*conjuncts[c]);
+		if (!rewritten) {
+			return false;
+		}
+		rest.push_back(std::move(rewritten));
+	}
+	result.read->where = AndAll(std::move(rest));
+	return true;
+}
 
 //! The stored atom of `block` computing `atom` (`stores(stored, atom)`), or null when none is stored
 template <class FUNC>
@@ -480,7 +525,8 @@ SemanticMaterializationMatcher::Status(const SemanticMaterialization &materializ
 }
 
 unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMaterialization &materialization,
-                                                                idx_t block, const string &alias) {
+                                                                idx_t block, const string &alias,
+                                                                optional_ptr<const SemanticTimeRange> range) {
 	auto table = make_uniq<BaseTableRef>();
 	{
 		lock_guard<mutex> guard(materialization.state->lock);
@@ -489,29 +535,61 @@ unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMa
 	}
 	auto &status = Status(materialization);
 	auto tail = status.tails.find(block);
-	if (tail == status.tails.end()) {
+	if (tail == status.tails.end() && !range) {
 		return std::move(table);
 	}
-	// the stored states, and those of the rows inserted since: their aggregates merge them
 	auto &stored_block = materialization.blocks[block];
-	InsertedRowSources sources(model, stored_block.home, tail->second);
-	SemanticCompileOptions options;
-	options.sources = &sources;
+	auto states = [&](idx_t atom, const FunctionExpression &compiled) {
+		return SemanticStateExpressions(stored_block.atoms[atom], compiled);
+	};
 	SemanticQueryCompiler compiler(model, context);
-	auto inserted = compiler.CompileStates(
-	    materialization.spec, block,
-	    [&](idx_t atom, const FunctionExpression &compiled) {
-		    return SemanticStateExpressions(stored_block.atoms[atom], compiled);
-	    },
-	    options);
+	auto union_all = [](vector<unique_ptr<QueryNode>> children) -> unique_ptr<QueryNode> {
+		if (children.size() == 1) {
+			return std::move(children[0]);
+		}
+		auto result = make_uniq<SetOperationNode>();
+		result->setop_type = SetOperationType::UNION_BY_NAME;
+		result->setop_all = true;
+		result->children = std::move(children);
+		return std::move(result);
+	};
 	auto stored = make_uniq<SelectNode>();
 	stored->select_list.push_back(make_uniq<StarExpression>());
 	stored->from_table = std::move(table);
-	auto rows = make_uniq<SetOperationNode>();
-	rows->setop_type = SetOperationType::UNION_BY_NAME;
-	rows->setop_all = true;
-	rows->children.push_back(std::move(stored));
-	rows->children.push_back(std::move(inserted->node));
+	unique_ptr<QueryNode> rows = std::move(stored);
+	if (tail != status.tails.end()) {
+		// the stored states, and those of the rows inserted since: their aggregates merge them
+		InsertedRowSources sources(model, stored_block.home, tail->second);
+		SemanticCompileOptions options;
+		options.sources = &sources;
+		vector<unique_ptr<QueryNode>> children;
+		children.push_back(std::move(rows));
+		children.push_back(std::move(compiler.CompileStates(materialization.spec, block, states, options)->node));
+		rows = union_all(std::move(children));
+	}
+	if (range) {
+		// the whole buckets of the range, and the rows of its partial buckets at the edges, as states from the sources
+		auto whole = make_uniq<SelectNode>();
+		whole->select_list.push_back(make_uniq<StarExpression>());
+		whole->from_table = MakeSubqueryRef(std::move(rows), alias);
+		whole->where_clause =
+		    WholeBucketFilter(*range, ColumnRef(SemanticDimensionColumn(range->bucket->dimension), alias));
+		vector<unique_ptr<QueryNode>> children;
+		children.push_back(std::move(whole));
+		auto ts = SemanticMarkers::Classify(*range->bucket->ts);
+		for (bool start_edge : {true, false}) {
+			// without a lower (upper) bound, the edge at the start (end) has no rows
+			if (!(start_edge ? range->lower : range->upper)) {
+				continue;
+			}
+			SemanticCompileOptions options;
+			options.row_filter = [&](SemanticJoinScope &scope, const vector<unique_ptr<ParsedExpression>> &) {
+				return EdgeFilter(*range, scope.ColumnReference(ts.index, ts.column), start_edge);
+			};
+			children.push_back(std::move(compiler.CompileStates(materialization.spec, block, states, options)->node));
+		}
+		rows = union_all(std::move(children));
+	}
 	return MakeSubqueryRef(std::move(rows), alias);
 }
 
@@ -532,7 +610,8 @@ SemanticMaterializationMatcher::FirstRead(idx_t home, const vector<idx_t> &using
 			if (!found.read || !Status(*materialization).usable) {
 				continue;
 			}
-			found.read->table = found.scope->BuildFrom(StoredRows(*materialization, b, found.scope->Alias()));
+			found.read->table =
+			    found.scope->BuildFrom(StoredRows(*materialization, b, found.scope->Alias(), found.range.get()));
 			used = true;
 			return std::move(found.read);
 		}
@@ -552,9 +631,8 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 	                 SemanticStoredDimensions stored) -> StoredRead {
 		// every aggregate of the block (stored, or a distinct count of stored dimensions), and the query's dimensions
 		// and filter computed from the stored rows
-		StoredRead result {
-		    make_uniq<StoredBlockScope>(model, std::move(stored), block, MATERIALIZATION_ALIAS, compiler, aliases),
-		    make_uniq<SemanticMaterializedRead>()};
+		StoredRead result {make_uniq<StoredBlockScope>(model, stored, block, MATERIALIZATION_ALIAS, compiler, aliases),
+		                   make_uniq<SemanticMaterializedRead>()};
 		auto &scope = *result.scope;
 		auto &read = *result.read;
 		vector<const SemanticMaterializedAtom *> stored_atoms;
@@ -578,7 +656,12 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 		}
 		if (request.where) {
 			read.where = scope.Rewrite(*request.where);
-			if (!read.where) {
+			// else a range filter at a stored time bucket: the stored rows and the edges are rolled up together
+			if (!read.where &&
+			    (!ReadRange(model, *request.where, block, *stored, result) ||
+			     !std::all_of(stored_atoms.begin(), stored_atoms.end(), [](const SemanticMaterializedAtom *atom) {
+				     return SemanticAggregateKindMerges(atom->kind);
+			     }))) {
 				return {};
 			}
 		}
