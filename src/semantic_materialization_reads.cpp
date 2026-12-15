@@ -403,21 +403,55 @@ struct StoredRead {
 	unique_ptr<SemanticMaterializedRead> read;
 };
 
+//! The stored atom of `block` computing `atom` (`stores(stored, atom)`), or null when none is stored
+template <class FUNC>
+const SemanticMaterializedAtom *StoredAtom(const SemanticMaterializedBlock &block, const SemanticAtom &atom,
+                                           FUNC stores) {
+	auto found = std::find_if(block.atoms.begin(), block.atoms.end(),
+	                          [&](const SemanticMaterializedAtom &candidate) { return stores(candidate.atom, atom); });
+	return found == block.atoms.end() ? nullptr : &*found;
+}
+
 //! Per atom, the stored atom of `block` computing it (`stores(stored, atom)`), or empty when one is not stored
 template <class FUNC>
 vector<const SemanticMaterializedAtom *> StoredAtoms(const SemanticMaterializedBlock &block,
                                                      const vector<const SemanticAtom *> &atoms, FUNC stores) {
 	vector<const SemanticMaterializedAtom *> result;
 	for (auto *atom : atoms) {
-		auto found =
-		    std::find_if(block.atoms.begin(), block.atoms.end(),
-		                 [&](const SemanticMaterializedAtom &candidate) { return stores(candidate.atom, *atom); });
-		if (found == block.atoms.end()) {
+		auto found = StoredAtom(block, *atom, stores);
+		if (!found) {
 			return {};
 		}
-		result.push_back(&*found);
+		result.push_back(found);
 	}
 	return result;
+}
+
+//! The read aggregate of `atom`, `count(DISTINCT k) [FILTER (f)]`, over the stored rows: `k` and `f` are functions of
+//! a stored group's dimensions (possibly through tables joined back), so every row of a group has the same values and
+//! counting the distinct ones of the groups is exact. Null when `atom` is not such an aggregate, or the stored rows
+//! cannot compute `k` or `f`.
+unique_ptr<ParsedExpression> DerivedDistinctCount(const SemanticAtom &atom, StoredBlockScope &scope) {
+	if (!atom.row_filters.empty() || atom.aggregate->GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    ClassifySemanticAggregate(*atom.aggregate, LogicalType::BIGINT) != SemanticAggregateKind::COUNT_DISTINCT) {
+		return nullptr;
+	}
+	auto &function = atom.aggregate->Cast<FunctionExpression>();
+	auto key = scope.Rewrite(Argument(function, 0));
+	if (!key) {
+		return nullptr;
+	}
+	unique_ptr<ParsedExpression> filter;
+	if (function.Filter()) {
+		filter = scope.Rewrite(*function.Filter());
+		if (!filter) {
+			return nullptr;
+		}
+	}
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(std::move(key));
+	return make_uniq<FunctionExpression>(function.FunctionName(), std::move(children), std::move(filter), nullptr,
+	                                     true);
 }
 
 } // namespace
@@ -513,21 +547,33 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 	if (block.non_additive_member != DConstants::INVALID_INDEX || block.cumulative != DConstants::INVALID_INDEX) {
 		return nullptr;
 	}
-	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
+	// a materialization storing every aggregate is preferred to one deriving some of them
+	auto match = [&](bool derive, const SemanticMaterialization &materialization, idx_t b,
 	                 SemanticStoredDimensions stored) -> StoredRead {
-		// every aggregate of the block, and the query's dimensions and filter computed from the stored rows
-		auto atoms = StoredAtoms(
-		    materialization.blocks[b], request.atoms,
-		    [](const SemanticAtom &stored_atom, const SemanticAtom &atom) { return stored_atom.Equals(atom); });
-		if (atoms.size() != request.atoms.size()) {
-			return {};
-		}
+		// every aggregate of the block (stored, or a distinct count of stored dimensions), and the query's dimensions
+		// and filter computed from the stored rows
 		StoredRead result {
 		    make_uniq<StoredBlockScope>(model, std::move(stored), block, MATERIALIZATION_ALIAS, compiler, aliases),
 		    make_uniq<SemanticMaterializedRead>()};
 		auto &scope = *result.scope;
 		auto &read = *result.read;
-		if (!scope.RewriteGrouping(request.dimensions, read.dimensions) || !scope.Aggregates(atoms)) {
+		vector<const SemanticMaterializedAtom *> stored_atoms;
+		vector<unique_ptr<ParsedExpression>> derived;
+		for (auto *atom : request.atoms) {
+			auto found = StoredAtom(
+			    materialization.blocks[b], *atom,
+			    [](const SemanticAtom &stored_atom, const SemanticAtom &other) { return stored_atom.Equals(other); });
+			if (found) {
+				stored_atoms.push_back(found);
+				derived.push_back(nullptr);
+			} else {
+				derived.push_back(derive ? DerivedDistinctCount(*atom, scope) : nullptr);
+				if (!derived.back()) {
+					return {};
+				}
+			}
+		}
+		if (!scope.RewriteGrouping(request.dimensions, read.dimensions) || !scope.Aggregates(stored_atoms)) {
 			return {};
 		}
 		if (request.where) {
@@ -536,12 +582,25 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 				return {};
 			}
 		}
-		for (auto *atom : atoms) {
-			read.aggregates.push_back(SemanticRollupExpression(*atom, scope.Alias()));
+		idx_t next_stored = 0;
+		for (auto &aggregate : derived) {
+			read.aggregates.push_back(aggregate
+			                              ? std::move(aggregate)
+			                              : SemanticRollupExpression(*stored_atoms[next_stored++], scope.Alias()));
 		}
 		return result;
 	};
-	return FirstRead(block.home, block.using_relationships, block, match);
+	auto stored_only = [&](const SemanticMaterialization &materialization, idx_t b, SemanticStoredDimensions stored) {
+		return match(false, materialization, b, std::move(stored));
+	};
+	auto read = FirstRead(block.home, block.using_relationships, block, stored_only);
+	if (read) {
+		return read;
+	}
+	return FirstRead(block.home, block.using_relationships, block,
+	                 [&](const SemanticMaterialization &materialization, idx_t b, SemanticStoredDimensions stored) {
+		                 return match(true, materialization, b, std::move(stored));
+	                 });
 }
 
 unique_ptr<SemanticMaterializedRead>

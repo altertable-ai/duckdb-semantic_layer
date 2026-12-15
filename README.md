@@ -731,8 +731,25 @@ its aggregates, the query's dimensions and `WHERE` clause can be computed from t
 `YEAR(orders.order_date)` from `orders.order_date`), and the materialization is fresh. Grouping by fewer dimensions
 rolls the stored groups up (`SUM` of sums, sum of sums divided by sum of counts for `AVG`, ...); aggregates stored as
 they are only answer queries at the materialization's own grain. When several materializations qualify, the one with
-the fewest dimensions (the fewest groups to aggregate) is read. Derived metrics combine blocks read from
+the fewest dimensions (the fewest groups to aggregate) is read; one storing every aggregate is preferred to one
+deriving some of them (below). Derived metrics combine blocks read from
 materializations and blocks computed from the sources.
+
+**Distinct counts from the stored dimensions.** A metric `count(DISTINCT k) [FILTER (f)]` that the materialization does
+not store is still answered when `k` and `f` can be computed from the stored dimensions (including the tables joined
+back, below): the distinct values of `k` are counted over the stored groups, which is exact because `k` and `f` take
+one value in a group. No state is stored for it. For example, a materialization at the grain
+`(events.distinct_id, events.stored_identity, events.utc_hour)` answers the people per day, the identities being
+joined back through the resolved identity:
+
+```sql
+-- events.people AS count(DISTINCT identities.uuid)
+SELECT * FROM SEMANTIC_VIEW(product_analytics
+  DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people);
+```
+
+A materialization storing the metric as a state is preferred. Only the aggregates of a query's own blocks are derived
+this way, not those of the aggregating dimensions below.
 
 **Joining tables back.** A materialization storing a relationship's key (its referencing columns or dimension, or the
 referenced key) also serves the dimensions of the referenced table and of the tables it references: they are joined to
