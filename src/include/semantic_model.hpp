@@ -168,10 +168,12 @@ enum class SemanticCumulativeKind : uint8_t {
 //! (semantic_cumulative.hpp). Equal clauses are stored once.
 //! Move-only: MSVC instantiates `vector`'s copy constructor unless the copy is explicitly deleted.
 struct SemanticCumulative {
-	//! The cumulative dimension: a dimension defined as a column
+	//! The cumulative dimension: a dimension defined as a column, or a grain of the time spine
 	idx_t dimension;
 	idx_t table;
 	string column;
+	//! That grain (week, month, quarter or year), empty for a column
+	string spine_grain;
 	LogicalType type;
 	SemanticCumulativeKind kind;
 	//! WINDOW: constant interval expression, as written
@@ -188,8 +190,8 @@ struct SemanticCumulative {
 
 	//! Whether both aggregate the same windows of the same column and reduce them the same way
 	bool Equals(const SemanticCumulative &other) const {
-		return table == other.table && StringUtil::CIEquals(column, other.column) && kind == other.kind &&
-		       part == other.part && period == other.period &&
+		return table == other.table && StringUtil::CIEquals(column, other.column) && spine_grain == other.spine_grain &&
+		       kind == other.kind && part == other.part && period == other.period &&
 		       (window ? other.window && window->Equals(*other.window) : !other.window);
 	}
 };
