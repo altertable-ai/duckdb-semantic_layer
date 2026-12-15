@@ -23,6 +23,7 @@
 
 namespace duckdb {
 
+class ClientContext;
 class SemanticModel;
 
 //! A stored dimension that is a time bucket of a TIMESTAMP WITH TIME ZONE column
@@ -69,11 +70,14 @@ unique_ptr<ParsedExpression> WholeBucketsStart(const SemanticTimeRange &range);
 //! C2, the end of the last whole bucket of the range (infinity without an upper bound):
 //!   CASE WHEN P_hi(next(B) - INTERVAL 1 microsecond) THEN next(B) ELSE start(B) END
 unique_ptr<ParsedExpression> WholeBucketsEnd(const SemanticTimeRange &range);
-//! Whether the bucket `bucket_value` is a whole bucket of the range: start(h) >= C1 AND end(h) <= C2
+//! Whether a bound of the range calls a volatile function (evaluated more than once, its values would differ)
+bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range);
+//! Whether the bucket `bucket_value` is a whole bucket of the range:
+//!   start(h) >= C1 AND end(h) <= C2 AND P_lo(start(h)) AND P_hi(end(h) - INTERVAL 1 microsecond)
 unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value);
-//! The rows of the range in the partial bucket at its start (ts < C1) or at its end (ts >= greatest(C1, C2)), `ts`
-//! being the column's value
+//! The finite rows of the range in the partial bucket at its start (ts < C1) or at its end (ts >= greatest(C1, C2)),
+//! `ts` being the column's value
 unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_ptr<ParsedExpression> ts,
                                         bool start_edge);
 

@@ -1,6 +1,10 @@
 #include "semantic_time_buckets.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -59,6 +63,28 @@ bool IsConstant(const ParsedExpression &expr) {
 	ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](const ParsedExpression &child) { constant = constant && IsConstant(child); });
 	return constant;
+}
+
+//! Whether `expr` calls a function that is volatile (random(), nextval(), ...), a macro or an unknown function
+bool IsVolatile(ClientContext &context, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto name = expr.Cast<FunctionExpression>().GetQualifiedName();
+		Binder::BindSchemaOrCatalog(context, name);
+		auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+		                               OnEntryNotFound::RETURN_NULL);
+		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+			return true;
+		}
+		for (auto &function : entry->Cast<ScalarFunctionCatalogEntry>().functions.functions) {
+			if (function->GetStability() == FunctionStability::VOLATILE) {
+				return true;
+			}
+		}
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || IsVolatile(context, child); });
+	return result;
 }
 
 bool IsLowerBound(ExpressionType comparison) {
@@ -275,9 +301,26 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 	vector<unique_ptr<ParsedExpression>> conditions;
 	conditions.push_back(Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
 	                             BucketStart(bucket, bucket_value->Copy()), WholeBucketsStart(range)));
-	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, BucketEnd(bucket, std::move(bucket_value)),
+	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, BucketEnd(bucket, bucket_value->Copy()),
 	                             WholeBucketsEnd(range)));
+	// the bucket of an infinite instant is that instant: C1 / C2 do not exclude it from an infinite bound
+	if (range.lower) {
+		conditions.push_back(Satisfies(*range.lower, BucketStart(bucket, bucket_value->Copy())));
+	}
+	if (range.upper) {
+		conditions.push_back(Satisfies(
+		    *range.upper, Binary("-", BucketEnd(bucket, std::move(bucket_value)), UnitInterval("microsecond"))));
+	}
 	return AndAll(std::move(conditions));
+}
+
+bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range) {
+	for (auto *bound : {range.lower.get(), range.upper.get()}) {
+		if (bound && IsVolatile(context, *bound->value)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_ptr<ParsedExpression> ts,
@@ -290,14 +333,17 @@ unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_p
 		conditions.push_back(Satisfies(*range.upper, ts->Copy()));
 	}
 	if (start_edge) {
-		conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHAN, std::move(ts), WholeBucketsStart(range)));
+		conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHAN, ts->Copy(), WholeBucketsStart(range)));
 	} else {
 		vector<unique_ptr<ParsedExpression>> ends;
 		ends.push_back(WholeBucketsStart(range));
 		ends.push_back(WholeBucketsEnd(range));
 		conditions.push_back(
-		    Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, std::move(ts), Call("greatest", std::move(ends))));
+		    Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, ts->Copy(), Call("greatest", std::move(ends))));
 	}
+	// an infinite instant is in a whole bucket (its own) whenever it is in the range
+	conditions.push_back(Compare(ExpressionType::COMPARE_GREATERTHAN, ts->Copy(), Infinity(true)));
+	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHAN, std::move(ts), Infinity(false)));
 	return AndAll(std::move(conditions));
 }
 

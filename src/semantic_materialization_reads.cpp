@@ -409,18 +409,26 @@ struct StoredRead {
 };
 
 //! Reads `where` as a range filter on a column of the block's home table at a stored UTC bucket of it, the other
-//! conjuncts rewritten over the stored rows into result.read->where. Buckets of other zones are not read: their hours
-//! are not always contiguous instants (when clocks go back, the repeated hour starts before timezone(zone, h)).
-bool ReadRange(const SemanticModel &model, const ParsedExpression &where, const SemanticBlockKey &block,
-               const vector<unique_ptr<ParsedExpression>> &stored, StoredRead &result) {
+//! conjuncts rewritten over the stored rows into result.read->where; false (leaving `result` unchanged) when it is
+//! not one. The stored rows and the edges are rolled up together, so every stored atom must merge. Buckets of other
+//! zones are not read: their hours are not always contiguous instants (when clocks go back, the repeated hour starts
+//! before timezone(zone, h)).
+bool ReadRange(ClientContext &context, const SemanticModel &model, const ParsedExpression &where,
+               const SemanticBlockKey &block, const vector<unique_ptr<ParsedExpression>> &stored,
+               const vector<const SemanticMaterializedAtom *> &stored_atoms, StoredRead &result) {
+	if (!std::all_of(stored_atoms.begin(), stored_atoms.end(),
+	                 [](const SemanticMaterializedAtom *atom) { return SemanticAggregateKindMerges(atom->kind); })) {
+		return false;
+	}
+	vector<unique_ptr<SemanticTimeBucket>> buckets;
 	for (idx_t d = 0; d < stored.size(); d++) {
 		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
 		if (bucket && SemanticMarkers::Classify(*bucket->ts).index == block.home &&
 		    StringUtil::CIEquals(bucket->zone, "UTC")) {
-			result.buckets.push_back(std::move(bucket));
+			buckets.push_back(std::move(bucket));
 		}
 	}
-	if (result.buckets.empty()) {
+	if (buckets.empty()) {
 		return false;
 	}
 	vector<const ParsedExpression *> conjuncts;
@@ -429,13 +437,13 @@ bool ReadRange(const SemanticModel &model, const ParsedExpression &where, const 
 	for (auto *conjunct : conjuncts) {
 		expanded.push_back(ExpandMembers(model, *conjunct, block));
 	}
-	result.range = FindTimeRange(model, expanded, result.buckets);
-	if (!result.range) {
+	auto range = FindTimeRange(model, expanded, buckets);
+	if (!range || HasVolatileBound(context, *range)) {
 		return false;
 	}
 	vector<unique_ptr<ParsedExpression>> rest;
 	for (idx_t c = 0; c < conjuncts.size(); c++) {
-		if (result.range->conjuncts.count(c)) {
+		if (range->conjuncts.count(c)) {
 			continue;
 		}
 		auto rewritten = result.scope->Rewrite(*conjuncts[c]);
@@ -445,6 +453,8 @@ bool ReadRange(const SemanticModel &model, const ParsedExpression &where, const 
 		rest.push_back(std::move(rewritten));
 	}
 	result.read->where = AndAll(std::move(rest));
+	result.buckets = std::move(buckets);
+	result.range = std::move(range);
 	return true;
 }
 
@@ -656,12 +666,8 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 		}
 		if (request.where) {
 			read.where = scope.Rewrite(*request.where);
-			// else a range filter at a stored time bucket: the stored rows and the edges are rolled up together
-			if (!read.where &&
-			    (!ReadRange(model, *request.where, block, *stored, result) ||
-			     !std::all_of(stored_atoms.begin(), stored_atoms.end(), [](const SemanticMaterializedAtom *atom) {
-				     return SemanticAggregateKindMerges(atom->kind);
-			     }))) {
+			// else a range filter at a stored time bucket
+			if (!read.where && !ReadRange(context, model, *request.where, block, *stored, stored_atoms, result)) {
 				return {};
 			}
 		}

@@ -21,7 +21,8 @@ INSERT INTO events VALUES
   (5, '2026-01-03 00:10+00', 'i2', 's3'),
   (6, '2026-03-28 23:30+00', 'i1', 's4'),
   (7, '2026-03-29 21:59+00', 'i1', 's4'),
-  (8, '2026-03-29 22:00+00', 'i2', 's5');
+  (8, '2026-03-29 22:00+00', 'i2', 's5'),
+  (9, '2026-01-02 10:50+00', 'i1', 's4');
 
 statement ok
 CREATE SEMANTIC VIEW tr
@@ -32,14 +33,15 @@ CREATE SEMANTIC VIEW tr
     events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
   METRICS (
     events.event_count AS count(*),
-    events.visits AS count(DISTINCT events.session_id));
+    events.visits AS count(DISTINCT events.session_id),
+    events.median_uuid AS median(events.uuid));
 
 statement ok
 ALTER SEMANTIC VIEW tr SET MAX_STALENESS = 3600;
 
 statement ok
 ALTER SEMANTIC VIEW tr ADD MATERIALIZATION hourly
-  AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count, events.visits;
+  AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count, events.visits, events.median_uuid;
 
 # an aligned range: whole hours only (the edges are empty)
 query I
@@ -87,6 +89,24 @@ SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_V
 ----
 false
 
+# a volatile bound would be evaluated more than once
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ ''2026-01-02 10:30+00'' + random() * INTERVAL 1 hour)');
+----
+false
+
+# a stable one is a constant of the query
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= now() - INTERVAL 3650 day AND events."timestamp" < current_timestamp)');
+----
+true
+
+# an aggregate stored as it is does not roll up with the edges
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr METRICS events.median_uuid WHERE events."timestamp" >= TIMESTAMPTZ ''2026-01-02 10:30+00'')');
+----
+false
+
 loop setting 0 2
 
 statement ok
@@ -95,57 +115,78 @@ SET semantic_view_materializations = ${setting};
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 00:00+00' AND events."timestamp" < TIMESTAMPTZ '2026-01-03 00:00+00');
 ----
-3
+4
 
 # no whole hour in the range
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" < TIMESTAMPTZ '2026-01-02 11:30+00');
 ----
-2
+3
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" > TIMESTAMPTZ '2026-01-01 23:30+00');
 ----
-7
+8
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" BETWEEN TIMESTAMPTZ '2026-01-02 10:00+00' AND TIMESTAMPTZ '2026-01-02 11:15+00');
 ----
-3
+4
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE TIMESTAMPTZ '2026-01-02 10:30+00' <= events."timestamp");
 ----
-6
+7
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= '2026-01-02');
 ----
-7
+8
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events.at >= TIMESTAMPTZ '2026-01-02 10:30+00');
 ----
-6
+7
 
 query III
 SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:00+00') ORDER BY 1;
 ----
-i1	3	2
+i1	4	2
 i2	2	1
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events.identity_uuid = 'i1' AND events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00');
 ----
-3
+4
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= events."timestamp");
 ----
-8
+9
 
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" > TIMESTAMPTZ '2026-01-02 10:40+00');
+----
+7
+
+# session s4 is in the edge and in whole hours: counted once
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.visits WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" < TIMESTAMPTZ '2026-03-29 22:00+00');
+----
+3
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' + random() * INTERVAL 0 hour);
+----
+7
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= now() - INTERVAL 3650 day AND events."timestamp" < current_timestamp);
+----
+9
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.median_uuid WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00');
 ----
 6
 
@@ -156,7 +197,7 @@ PREPARE from_ts AS SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHE
 query I
 EXECUTE from_ts(TIMESTAMPTZ '2026-01-02 10:30+00', TIMESTAMPTZ '2026-01-02 11:30+00');
 ----
-2
+3
 
 statement ok
 DEALLOCATE from_ts;
@@ -183,7 +224,7 @@ SET semantic_view_materializations = ${setting};
 query I
 SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= '2026-01-02');
 ----
-8
+9
 
 endloop
 
@@ -210,3 +251,69 @@ query I
 SELECT sql ILIKE '%paris__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(paris METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ ''2026-01-02 10:30+00'')');
 ----
 false
+
+# infinite instants are their own bucket: they are counted only inside the bounds
+statement ok
+CREATE TABLE infinite_events (uuid INT, "timestamp" TIMESTAMPTZ);
+
+statement ok
+INSERT INTO infinite_events VALUES (1, '2026-01-02 10:00+00'), (2, 'infinity'), (3, '-infinity');
+
+statement ok
+CREATE SEMANTIC VIEW infinite
+  TABLES (events AS infinite_events PRIMARY KEY (uuid))
+  DIMENSIONS (events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW infinite SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW infinite ADD MATERIALIZATION hourly AS DIMENSIONS events.utc_hour METRICS events.event_count;
+
+query I
+SELECT sql ILIKE '%infinite__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" < ''infinity'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" < 'infinity');
+----
+2
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" > '-infinity');
+----
+2
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" > '-infinity' AND events."timestamp" < 'infinity');
+----
+1
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" >= '2026-01-02');
+----
+2
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" <= 'infinity');
+----
+3
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" <= '-infinity');
+----
+1
+
+query I
+SELECT * FROM SEMANTIC_VIEW(infinite METRICS events.event_count WHERE events."timestamp" >= 'infinity');
+----
+1
+
+endloop
