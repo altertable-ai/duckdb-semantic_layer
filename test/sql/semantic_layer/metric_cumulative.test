@@ -685,3 +685,44 @@ CREATE SEMANTIC VIEW bad TABLES (dates PRIMARY KEY (day), events PRIMARY KEY (ev
   DIMENSIONS (dates.day AS day) METRICS (events.x CUMULATIVE (dates.day AVERAGE) AS SQRT(SUM(amount)));
 ----
 AVERAGE requires a metric computed from a single aggregate
+
+# a WHERE on the anchors bounds the rows read to their windows: one row group per period (2020, 2026-01, 2026-03)
+statement ok
+ATTACH '{TEST_DIR}/cumulative_bounds.duckdb' AS bounds (ROW_GROUP_SIZE 2048);
+
+statement ok
+USE bounds;
+
+statement ok
+CREATE TABLE visits AS SELECT i AS visit_id,
+  CASE i // 2048 WHEN 0 THEN DATE '2020-01-15' WHEN 1 THEN DATE '2026-01-10' ELSE DATE '2026-03-01' + CAST(i % 2 AS INTEGER) END AS visited_on
+FROM range(6144) AS t(i);
+
+statement ok
+CREATE SEMANTIC VIEW traffic TABLES (visits PRIMARY KEY (visit_id) TIME (visited_on))
+  DIMENSIONS (visits.visited_on AS visited_on)
+  METRICS (visits.visits_ytd CUMULATIVE (visits.visited_on TO YEAR) AS COUNT(*),
+           visits.daily_ytd CUMULATIVE (metric_time.day TO YEAR) AS COUNT(*));
+
+# the earliest anchor, 2026-03-01, starts its year on 2026-01-01: skip 2020, read January and March
+query II
+EXPLAIN ANALYZE SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ytd
+  WHERE visits.visited_on >= DATE '2026-03-01');
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 2 / 3.*
+
+# 2026-03-01 counts January's 2048 rows: a bound at the anchor instead of its year would give 1024
+query II
+SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS visits.visited_on METRICS visits.visits_ytd
+  WHERE visits.visited_on >= DATE '2026-03-01') ORDER BY visited_on;
+----
+2026-03-01	3072
+2026-03-02	4096
+
+# the time spine's anchors are read from the rows, which are not bounded
+query II
+SELECT * FROM SEMANTIC_VIEW(traffic DIMENSIONS metric_time.day METRICS visits.daily_ytd
+  WHERE metric_time.day >= DATE '2026-03-01') ORDER BY day;
+----
+2026-03-01	3072
+2026-03-02	4096

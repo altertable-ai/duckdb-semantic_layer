@@ -22,28 +22,31 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 // Window
 //===--------------------------------------------------------------------===//
-unique_ptr<ParsedExpression> SemanticCumulativeWindow(const SemanticCumulative &cumulative,
-                                                      unique_ptr<ParsedExpression> date,
-                                                      unique_ptr<ParsedExpression> anchor) {
+//! Whether `date` does not come before the start of anchor `anchor`'s window; nullptr for a running total
+static unique_ptr<ParsedExpression> WindowStart(const SemanticCumulative &cumulative, unique_ptr<ParsedExpression> date,
+                                                unique_ptr<ParsedExpression> anchor) {
 	vector<unique_ptr<ParsedExpression>> children;
-	unique_ptr<ParsedExpression> start;
 	switch (cumulative.kind) {
 	case SemanticCumulativeKind::WINDOW:
 		// anchor - window < date
-		children.push_back(anchor->Copy());
+		children.push_back(std::move(anchor));
 		children.push_back(cumulative.window->Copy());
-		start = Compare(ExpressionType::COMPARE_GREATERTHAN, date->Copy(), Call("-", std::move(children), true));
-		break;
+		return Compare(ExpressionType::COMPARE_GREATERTHAN, std::move(date), Call("-", std::move(children), true));
 	case SemanticCumulativeKind::GRAIN:
 		// date_trunc(part, anchor) <= date
 		children.push_back(ConstantExpression::FromValue(Value(cumulative.part)));
-		children.push_back(anchor->Copy());
-		start = Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, date->Copy(),
-		                Call("date_trunc", std::move(children)));
-		break;
+		children.push_back(std::move(anchor));
+		return Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, std::move(date),
+		               Call("date_trunc", std::move(children)));
 	default:
-		break;
+		return nullptr;
 	}
+}
+
+unique_ptr<ParsedExpression> SemanticCumulativeWindow(const SemanticCumulative &cumulative,
+                                                      unique_ptr<ParsedExpression> date,
+                                                      unique_ptr<ParsedExpression> anchor) {
+	auto start = WindowStart(cumulative, date->Copy(), anchor->Copy());
 	vector<unique_ptr<ParsedExpression>> conditions;
 	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(date), std::move(anchor)));
 	if (start) {
@@ -241,6 +244,55 @@ unique_ptr<CommonTableExpressionInfo> Cte(unique_ptr<QueryNode> query, CTEMateri
 	return cte;
 }
 
+//! Whether `expr` reads the anchor and no leaf
+bool ReadsOnlyAnchor(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return expr.Cast<ColumnRefExpression>().GetColumnName() == CUMULATIVE_ANCHOR_COLUMN;
+	}
+	bool result = true;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result && ReadsOnlyAnchor(child); });
+	return result;
+}
+
+//! Stage 1 reads the rows from the start of the window of the earliest anchor kept by the WHERE conjuncts that read
+//! only the anchor, so that a bounded WHERE does not scan the whole table. Later rows stay: they set __sv_cmax.
+void BoundRowsByAnchors(const SemanticCumulative &cumulative, SemanticCumulativeParts &parts) {
+	if (cumulative.kind == SemanticCumulativeKind::ALL || !parts.anchor_where) {
+		return;
+	}
+	vector<const ParsedExpression *> conjuncts;
+	SplitConjuncts(*parts.anchor_where, conjuncts);
+	vector<unique_ptr<ParsedExpression>> anchor_where;
+	for (auto *conjunct : conjuncts) {
+		if (ReadsOnlyAnchor(*conjunct)) {
+			anchor_where.push_back(conjunct->Copy());
+		}
+	}
+	if (anchor_where.empty()) {
+		return;
+	}
+	vector<unique_ptr<ParsedExpression>> anchor;
+	anchor.push_back(ColumnRef(CUMULATIVE_ANCHOR_COLUMN));
+	auto earliest = make_uniq<SelectNode>();
+	earliest->select_list.push_back(Call("min", std::move(anchor)));
+	earliest->from_table = CteRef(ANCHORS_CTE);
+	earliest->where_clause = AndAll(std::move(anchor_where));
+	auto start = WindowStart(cumulative, parts.date->Copy(), MakeScalarSubquery(std::move(earliest)));
+	if (cumulative.type.id() == LogicalTypeId::DATE) {
+		// DATE - INTERVAL and date_trunc(part, DATE) are TIMESTAMPs, which would cast the column and keep the bound
+		// out of the scan; rounding the bound down to its day keeps every row of the window
+		auto &right = start->Cast<ComparisonExpression>().RightMutable();
+		right = make_uniq<CastExpression>(LogicalType::DATE, std::move(right));
+	}
+	vector<unique_ptr<ParsedExpression>> where;
+	if (parts.rows->where_clause) {
+		where.push_back(std::move(parts.rows->where_clause));
+	}
+	where.push_back(std::move(start));
+	parts.rows->where_clause = AndAll(std::move(where));
+}
+
 //! The time spine's anchors: every day from the dated rows' minimum to their maximum, inclusive
 //! (SELECT CAST(unnest(generate_series(lo, hi, INTERVAL 1 DAY)) AS DATE) FROM (SELECT min(c) lo, max(c) hi FROM dated))
 unique_ptr<QueryNode> SpineAnchors() {
@@ -310,7 +362,11 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
                                                      optional_ptr<const SemanticTableSources> sources,
                                                      const SemanticCumulative &cumulative,
                                                      SemanticCumulativeParts parts) {
+	auto spine = model.IsTimeSpine(cumulative.table);
 	// stage 1: the rows read the date and the leaves
+	if (!spine) {
+		BoundRowsByAnchors(cumulative, parts);
+	}
 	parts.date->SetAlias(Identifier(CUMULATIVE_DATE_COLUMN));
 	parts.rows->select_list.push_back(std::move(parts.date));
 	for (auto &leaf : parts.leaves) {
@@ -350,11 +406,15 @@ SemanticCumulativeBlock BuildSemanticCumulativeBlock(ClientContext &context, con
 	}
 	anchored->where_clause = std::move(parts.anchor_where);
 	anchored->from_table = std::move(join);
-	auto dated_materialized = model.IsTimeSpine(cumulative.table) ? CTEMaterialize::CTE_MATERIALIZE_ALWAYS
-	                                                              : CTEMaterialize::CTE_MATERIALIZE_NEVER;
-	anchored->cte_map.map.insert(DATED_CTE, Cte(std::move(dated), dated_materialized));
-	anchored->cte_map.map.insert(
-	    ANCHORS_CTE, Cte(Anchors(model, aliases, sources, cumulative), CTEMaterialize::CTE_MATERIALIZE_NEVER));
+	auto anchors = Cte(Anchors(model, aliases, sources, cumulative), CTEMaterialize::CTE_MATERIALIZE_NEVER);
+	// a CTE reads only the CTEs before it, and the bounded rows read the anchors
+	if (spine) {
+		anchored->cte_map.map.insert(DATED_CTE, Cte(std::move(dated), CTEMaterialize::CTE_MATERIALIZE_ALWAYS));
+		anchored->cte_map.map.insert(ANCHORS_CTE, std::move(anchors));
+	} else {
+		anchored->cte_map.map.insert(ANCHORS_CTE, std::move(anchors));
+		anchored->cte_map.map.insert(DATED_CTE, Cte(std::move(dated), CTEMaterialize::CTE_MATERIALIZE_NEVER));
+	}
 	GroupByAll(*anchored);
 	// stage 5: per dimension tuple
 	SemanticCumulativeBlock result;
