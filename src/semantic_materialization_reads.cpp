@@ -106,38 +106,56 @@ struct StoredTimeBucket {
 	timestamp_t to;
 };
 
+//! The stored time buckets of the block's rows `accept` takes, and the range filter the conjuncts of `where` put on the
+//! column of one of them (null without one, or when a bound calls a volatile function: evaluated more than once, its
+//! values would differ)
+struct StoredBucketRange {
+	vector<unique_ptr<SemanticTimeBucket>> buckets;
+	vector<const ParsedExpression *> conjuncts;
+	unique_ptr<SemanticTimeRange> range;
+};
+
+template <class FUNC>
+StoredBucketRange FindStoredBucketRange(ClientContext &context, const SemanticModel &model,
+                                        const vector<unique_ptr<ParsedExpression>> &stored,
+                                        optional_ptr<const ParsedExpression> where, const SemanticBlockKey &block,
+                                        FUNC accept) {
+	StoredBucketRange result;
+	for (idx_t d = 0; d < stored.size(); d++) {
+		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
+		if (bucket && accept(*bucket)) {
+			result.buckets.push_back(std::move(bucket));
+		}
+	}
+	if (!where || result.buckets.empty()) {
+		return result;
+	}
+	SplitConjuncts(*where, result.conjuncts);
+	vector<unique_ptr<ParsedExpression>> expanded;
+	for (auto *conjunct : result.conjuncts) {
+		expanded.push_back(ExpandMembers(model, *conjunct, block));
+	}
+	result.range = FindTimeRange(model, expanded, result.buckets);
+	if (result.range && HasVolatileBound(context, *result.range)) {
+		result.range.reset();
+	}
+	return result;
+}
+
 //! The stored UTC buckets of a minute or an hour, from which coarser buckets of other zones are computed, with the
 //! range `where` puts on their column (the defaults of EvaluateTimeRange without one)
 vector<StoredTimeBucket> StoredTimeBuckets(ClientContext &context, const SemanticModel &model,
                                            const vector<unique_ptr<ParsedExpression>> &stored,
                                            optional_ptr<const ParsedExpression> where, const SemanticBlockKey &block) {
-	vector<unique_ptr<SemanticTimeBucket>> buckets;
-	for (idx_t d = 0; d < stored.size(); d++) {
-		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
-		if (bucket && StringUtil::CIEquals(bucket->zone, "UTC") && bucket->unit != "day") {
-			buckets.push_back(std::move(bucket));
-		}
-	}
-	unique_ptr<SemanticTimeRange> range;
-	if (where && !buckets.empty()) {
-		vector<const ParsedExpression *> conjuncts;
-		SplitConjuncts(*where, conjuncts);
-		vector<unique_ptr<ParsedExpression>> expanded;
-		for (auto *conjunct : conjuncts) {
-			expanded.push_back(ExpandMembers(model, *conjunct, block));
-		}
-		range = FindTimeRange(model, expanded, buckets);
-		// a volatile bound evaluated when planning may not be the query's
-		if (range && HasVolatileBound(context, *range)) {
-			range.reset();
-		}
-	}
+	auto found = FindStoredBucketRange(context, model, stored, where, block, [](const SemanticTimeBucket &bucket) {
+		return StringUtil::CIEquals(bucket.zone, "UTC") && bucket.unit != "day";
+	});
 	timestamp_t from, to, default_from, default_to;
-	EvaluateTimeRange(context, range.get(), from, to);
+	EvaluateTimeRange(context, found.range.get(), from, to);
 	EvaluateTimeRange(context, nullptr, default_from, default_to);
 	vector<StoredTimeBucket> result;
-	for (auto &bucket : buckets) {
-		bool ranged = range && bucket->ts->Equals(*range->bucket->ts);
+	for (auto &bucket : found.buckets) {
+		bool ranged = found.range && bucket->ts->Equals(*found.range->bucket->ts);
 		result.push_back({std::move(bucket), ranged ? from : default_from, ranged ? to : default_to});
 	}
 	return result;
@@ -519,27 +537,14 @@ bool ReadRange(ClientContext &context, const SemanticModel &model, const ParsedE
 	                 [](const SemanticMaterializedAtom *atom) { return SemanticAggregateKindMerges(atom->kind); })) {
 		return false;
 	}
-	vector<unique_ptr<SemanticTimeBucket>> buckets;
-	for (idx_t d = 0; d < stored.size(); d++) {
-		auto bucket = RecognizeTimeBucket(model, *stored[d], d);
-		if (bucket && SemanticMarkers::Classify(*bucket->ts).index == block.home &&
-		    StringUtil::CIEquals(bucket->zone, "UTC")) {
-			buckets.push_back(std::move(bucket));
-		}
-	}
-	if (buckets.empty()) {
+	auto found = FindStoredBucketRange(context, model, stored, &where, block, [&](const SemanticTimeBucket &bucket) {
+		return SemanticMarkers::Classify(*bucket.ts).index == block.home && StringUtil::CIEquals(bucket.zone, "UTC");
+	});
+	if (!found.range) {
 		return false;
 	}
-	vector<const ParsedExpression *> conjuncts;
-	SplitConjuncts(where, conjuncts);
-	vector<unique_ptr<ParsedExpression>> expanded;
-	for (auto *conjunct : conjuncts) {
-		expanded.push_back(ExpandMembers(model, *conjunct, block));
-	}
-	auto range = FindTimeRange(model, expanded, buckets);
-	if (!range || HasVolatileBound(context, *range)) {
-		return false;
-	}
+	auto &conjuncts = found.conjuncts;
+	auto &range = found.range;
 	vector<unique_ptr<ParsedExpression>> rest;
 	for (idx_t c = 0; c < conjuncts.size(); c++) {
 		if (range->conjuncts.count(c)) {
@@ -552,7 +557,7 @@ bool ReadRange(ClientContext &context, const SemanticModel &model, const ParsedE
 		rest.push_back(std::move(rewritten));
 	}
 	result.read->where = AndAll(std::move(rest));
-	result.buckets = std::move(buckets);
+	result.buckets = std::move(found.buckets);
 	result.range = std::move(range);
 	return true;
 }

@@ -14,8 +14,9 @@
 // buckets at the edges, read from the sources.
 // A coarser bucket of the session's zone or of a constant zone (date_trunc('day',
 // ts), CAST(ts AS DATE), ...) is computed from a stored UTC bucket of a minute or
-// an hour when every UTC offset of the zone over the query's range is a whole
-// number of the stored unit: it is constant on each stored bucket.
+// an hour when, over the query's range, every UTC offset of the zone is a whole
+// number of the stored unit and changes at the start of a stored bucket: it is
+// constant on each stored bucket.
 //
 //===----------------------------------------------------------------------===//
 
@@ -81,14 +82,16 @@ bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range);
 //!   start(h) >= C1 AND end(h) <= C2 AND P_lo(start(h)) AND P_hi(end(h) - INTERVAL 1 microsecond)
 unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value);
-//! Whether every UTC offset of `zone` (empty: the session's) at daily steps over [from - 1 day, to + 1 day], and at its
-//! ends, is a whole number of `unit_seconds`. Checked once per (zone, from, to, unit) on a side connection set to the
-//! zone; false when the check fails (an unknown zone).
+//! Whether the buckets of `unit_seconds` of UTC instants have one UTC offset of `zone` (empty: the session's) each, a
+//! whole number of the unit: the offsets at daily steps over [from - 1 day, to + 1 day] (`from` and `to` rounded out to
+//! whole UTC days, within 1900-2200) are whole numbers of the unit, and on a day the offset changes, it is the same at
+//! both ends of each bucket. Checked once per (zone, from, to, unit) on a side connection set to the zone; false when
+//! the check fails (an unknown zone).
 bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
                           int64_t unit_seconds);
 
 //! The instants a query reads of a column: the values of the bounds of `range` (null: no range), the missing ones and
-//! those that cannot be evaluated being 1970-01-01 / 2100-01-01 UTC
+//! those that cannot be evaluated being 1970-01-01 / 2100-01-01 UTC (or the other bound, when it is beyond)
 void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range, timestamp_t &from,
                        timestamp_t &to);
 
@@ -96,8 +99,9 @@ void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRa
 //! the stored rows: Q(start(bucket_value)), when it is constant on each stored bucket; or null. Q is
 //!   date_trunc('<hour | day | week | month | quarter | year>', t),
 //!   CAST(t AS DATE) or CAST(CAST(t AS TIMESTAMP) AS DATE)
-//! with t ts or timezone('<z>', ts). `bucket` must be a UTC bucket of a minute or an hour, and the offsets of the zone
-//! over [from, to] whole numbers of its unit (SemanticWholeOffsets).
+//! with t ts or timezone('<z>', ts). `bucket` must be a UTC bucket of a minute or an hour, the offsets of the zone
+//! over [from, to] whole numbers of its unit changing at its buckets' starts (SemanticWholeOffsets), and the session's
+//! calendar gregorian.
 unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const SemanticModel &model,
                                            const ParsedExpression &expanded, const SemanticTimeBucket &bucket,
                                            unique_ptr<ParsedExpression> bucket_value, timestamp_t from, timestamp_t to);

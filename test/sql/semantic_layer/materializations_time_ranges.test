@@ -581,3 +581,160 @@ endloop
 
 statement ok
 RESET semantic_view_materializations;
+
+# around offset changes, and infinite instants
+statement ok
+CREATE TABLE edge_events (uuid INT, "timestamp" TIMESTAMPTZ);
+
+statement ok
+INSERT INTO edge_events VALUES
+  (1, '2000-10-29 03:00:30+00'),
+  (2, '2000-10-29 03:30+00'),
+  (3, '2026-03-29 00:30+00'),
+  (4, '2026-03-29 01:30+00'),
+  (5, '2026-10-25 00:30+00'),
+  (6, '2026-10-25 01:30+00'),
+  (7, 'infinity'),
+  (8, '-infinity');
+
+statement ok
+CREATE SEMANTIC VIEW edges
+  TABLES (events AS edge_events PRIMARY KEY (uuid))
+  DIMENSIONS (events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW edges SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW edges ADD MATERIALIZATION hourly AS DIMENSIONS events.utc_hour METRICS events.event_count;
+
+# Paris changes its offset at the start of a UTC hour
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS date_trunc(''hour'', events."timestamp") AS hour METRICS events.event_count)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS date_trunc('hour', events."timestamp") AS hour METRICS events.event_count) ORDER BY 1;
+----
+-infinity	1
+2000-10-29 04:00:00+01	2
+2026-03-29 01:00:00+01	1
+2026-03-29 03:00:00+02	1
+2026-10-25 02:00:00+01	2
+infinity	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count) ORDER BY 1;
+----
+-infinity	1
+2000-10-29	2
+2026-03-29	2
+2026-10-25	2
+infinity	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS date_trunc('day', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= '2026-01-01') ORDER BY 1;
+----
+2026-03-29 00:00:00+01	2
+2026-10-25 00:00:00+02	2
+infinity	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# the stored hours are not read in another calendar
+statement ok
+SET Calendar = 'islamic-civil';
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS date_trunc(''hour'', events."timestamp") AS hour METRICS events.event_count)');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query I
+SELECT count(*) FROM SEMANTIC_VIEW(edges DIMENSIONS date_trunc('hour', events."timestamp") AS hour METRICS events.event_count);
+----
+6
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET Calendar = 'gregorian';
+
+# Moncton changed its offset at 00:01 local time until 2006: in the middle of a UTC hour
+statement ok
+SET TimeZone = 'America/Moncton';
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count)');
+----
+false
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" >= ''2000-01-01'' AND events."timestamp" < ''2001-01-01'')');
+----
+false
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" >= ''2010-01-01'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count) ORDER BY 1;
+----
+-infinity	1
+2000-10-28	1
+2000-10-29	1
+2026-03-28	2
+2026-10-24	2
+infinity	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" >= '2010-01-01') ORDER BY 1;
+----
+2026-03-28	2
+2026-10-24	2
+infinity	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# a bound far away does not make the offset check longer than 1900-2200
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+SELECT sql ILIKE '%edges__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(edges DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" < ''200000-12-31'')');
+----
+true
+
+statement ok
+SET TimeZone = 'UTC';

@@ -1,5 +1,5 @@
 # name: test/sql/semantic_layer/materializations_time_ranges_ducklake.test
-# description: range filters read from a materialization of UTC hours in DuckLake: whole hours from the stored rows and the rows inserted since, partial hours from the sources; incremental refresh; days of the session's zone from the stored hours; people resolved through an identity merge
+# description: range filters read from a materialization of UTC hours in DuckLake: whole hours from the stored rows and the rows inserted since, partial hours from the sources; incremental refresh; days of the session's zone (metric_time.day too) from the stored hours; people resolved through an identity merge
 # group: [semantic_layer]
 
 require semantic_layer
@@ -43,6 +43,15 @@ CREATE SEMANTIC VIEW tr
 statement ok
 ALTER SEMANTIC VIEW tr ADD MATERIALIZATION hourly IN pa
   AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count, events.visits;
+
+statement ok
+CREATE SEMANTIC VIEW tr_time
+  TABLES (events AS pa.main.events PRIMARY KEY (uuid) TIME ("timestamp"))
+  DIMENSIONS (events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW tr_time ADD MATERIALIZATION hourly IN pa AS DIMENSIONS events.utc_hour METRICS events.event_count;
 
 query II
 SELECT sql ILIKE '%tr__hourly%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
@@ -120,6 +129,11 @@ SELECT sql ILIKE '%tr__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', '
 ----
 true	true	true
 
+query III
+SELECT sql ILIKE '%tr_time__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr_time DIMENSIONS metric_time.day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true	true
+
 loop setting 0 2
 
 statement ok
@@ -140,6 +154,14 @@ SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc('day', events."timestamp") 
 2026-01-03 00:00:00+01	2	2
 2026-03-29 00:00:00+01	2	1
 2026-03-30 00:00:00+02	2	2
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tr_time DIMENSIONS metric_time.day METRICS events.event_count WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+2026-01-02	3
+2026-01-03	2
+2026-03-29	2
+2026-03-30	2
 
 endloop
 

@@ -830,11 +830,15 @@ clocks go back, a local hour spans two hours of instants.
 the session's zone or in a constant zone: `date_trunc('<hour | day | week | month | quarter | year>', ts)`,
 `CAST(ts AS DATE)`, `metric_time.day`, `.week`, ... (for a table whose `TIME` is `ts`), and the same over
 `timezone('<zone>', ts)`, alone or inside other expressions, with or without a range filter. Each is computed from the
-start of the stored bucket, on which it is constant when every UTC offset of the zone over the query's range is a
-whole number of the stored unit: `Europe/Paris` days, DST included, are unions of UTC hours. The offsets are checked
-once per zone and range (daily, from the range's bounds evaluated when planning, else from 1970 to 2100). In a zone
-with other offsets over the range (`Asia/Kolkata` or `America/St_Johns` from UTC hours, `America/Caracas` before
-2016), the query reads the sources. Day buckets are not coarsened, nor buckets of other zones.
+start of the stored bucket, on which it is constant when, over the query's range, every UTC offset of the zone is a
+whole number of the stored unit and changes at the start of a stored bucket: `Europe/Paris` days, DST included, are
+unions of UTC hours. The offsets are checked once per zone and range, at daily steps (and every bucket of the days
+they change), between the range's bounds evaluated when planning (from 1970 to 2100 without them), rounded out to
+whole UTC days and kept within 1900 to 2200: zones keep local mean times before 1900, and their last rule after their
+last change. In a zone with other offsets over the range (`Asia/Kolkata` or `America/St_Johns` from UTC hours,
+`America/Caracas` before 2016, `America/Moncton`, which changed at 00:01 local time until 2006), the query reads the
+sources. Day buckets are not coarsened, nor buckets of other zones, nor any bucket in a `Calendar` other than
+gregorian.
 
 ```sql
 SET TimeZone = 'Europe/Paris';

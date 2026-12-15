@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/connection.hpp"
@@ -262,12 +263,21 @@ unique_ptr<ParsedExpression> Substitute(const ParsedExpression &expr, const Pars
 	return result;
 }
 
-timestamp_t DefaultRangeStart() {
-	return Timestamp::FromDatetime(Date::FromDate(1970, 1, 1), dtime_t(0));
+timestamp_t StartOfYear(int32_t year) {
+	return Timestamp::FromDatetime(Date::FromDate(year, 1, 1), dtime_t(0));
 }
 
-timestamp_t DefaultRangeEnd() {
-	return Timestamp::FromDatetime(Date::FromDate(2100, 1, 1), dtime_t(0));
+//! Whether `error` must end the query instead of falling back to the sources
+bool EndsQuery(const ErrorData &error) {
+	switch (error.Type()) {
+	case ExceptionType::INTERRUPT:
+	case ExceptionType::FATAL:
+	case ExceptionType::INTERNAL:
+	case ExceptionType::OUT_OF_MEMORY:
+		return true;
+	default:
+		return false;
+	}
 }
 
 //! The instant of constant `value` (as the comparison with the column casts it), or `otherwise` when it is NULL or
@@ -298,28 +308,43 @@ WholeOffsetsCache &GetWholeOffsetsCache() {
 	return cache;
 }
 
-//! Runs the check of SemanticWholeOffsets on a side connection set to `zone`
+//! Runs the check of SemanticWholeOffsets on a side connection set to `zone`: the offsets of the daily samples are
+//! whole numbers of the unit, and on the days the offset changes, it is the same at both ends of every bucket
 bool CheckWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
                        int64_t unit_seconds) {
-	auto instant = [](timestamp_t t, const char *step) {
-		return StringUtil::Format("to_timestamp(%lld) %s INTERVAL 1 day", Timestamp::GetEpochSeconds(t), step);
-	};
+	auto unit_us = unit_seconds * Interval::MICROS_PER_SEC;
 	auto sql = StringUtil::Format(
-	    "SELECT coalesce(bool_and(date_part('timezone', t) %% %lld = 0), true) FROM (SELECT unnest(generate_series(%s, "
-	    "%s, INTERVAL 1 day)) AS t UNION ALL SELECT %s)",
-	    unit_seconds, instant(from, "-"), instant(to, "+"), instant(to, "+"));
+	    "WITH samples AS (SELECT t, date_part('timezone', t) AS o, lead(t) OVER (ORDER BY t) AS next_t, "
+	    "lead(date_part('timezone', t)) OVER (ORDER BY t) AS next_o FROM ("
+	    "SELECT unnest(generate_series(to_timestamp(%lld) - INTERVAL 1 day, to_timestamp(%lld) + INTERVAL 1 day, "
+	    "INTERVAL 1 day)) AS t UNION ALL SELECT to_timestamp(%lld) + INTERVAL 1 day)) "
+	    "SELECT coalesce(bool_and(o %% %lld = 0), true) AND NOT EXISTS (SELECT 1 FROM samples, "
+	    "unnest(generate_series(to_timestamp(floor(epoch(t) / %lld) * %lld), next_t, to_microseconds(%lld))) AS g(s) "
+	    "WHERE o <> next_o AND date_part('timezone', s) <> date_part('timezone', s + to_microseconds(%lld))) "
+	    "FROM samples",
+	    Timestamp::GetEpochSeconds(from), Timestamp::GetEpochSeconds(to), Timestamp::GetEpochSeconds(to), unit_seconds,
+	    unit_seconds, unit_seconds, unit_us, unit_us - 1);
 	try {
 		Connection connection(*context.db);
 		SemanticTimeSetting setting;
 		setting.time_zone = zone;
+		// with lock_configuration, SET fails: the check fails and the buckets are not coarsened
 		ApplyTimeSetting(connection, setting);
 		auto result = connection.Query(sql);
 		if (result->HasError()) {
+			if (EndsQuery(result->GetErrorObject())) {
+				result->ThrowError();
+			}
 			return false;
 		}
 		auto value = result->Collection().GetValue(0, 0);
 		return !value.IsNull() && BooleanValue::Get(value);
-	} catch (std::exception &) {
+	} catch (std::bad_alloc &) {
+		throw;
+	} catch (std::exception &ex) {
+		if (EndsQuery(ErrorData(ex))) {
+			throw;
+		}
 		return false;
 	}
 }
@@ -463,6 +488,18 @@ bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_
 	if (!Value::IsFinite(from) || !Value::IsFinite(to)) {
 		return false;
 	}
+	// whole UTC days (a superset: ranges relative to now() share their check), over the years ICU covers with whole
+	// offsets (local mean times before 1900; the last rule of a zone repeats after its last transition)
+	auto first_day = Timestamp::FromDatetime(Timestamp::GetDate(from), dtime_t(0));
+	auto last_day = Timestamp::FromDatetime(Timestamp::GetDate(to), dtime_t(0));
+	if (last_day < to) {
+		last_day.value += Interval::MICROS_PER_DAY;
+	}
+	auto clamp = [](timestamp_t t) {
+		return MaxValue(StartOfYear(1900), MinValue(StartOfYear(2200), t));
+	};
+	from = clamp(first_day);
+	to = clamp(last_day);
 	auto key = std::make_tuple(target, from.value, to.value, unit_seconds);
 	auto &cache = GetWholeOffsetsCache();
 	{
@@ -484,27 +521,38 @@ bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_
 
 void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range, timestamp_t &from,
                        timestamp_t &to) {
-	from = DefaultRangeStart();
-	to = DefaultRangeEnd();
+	from = StartOfYear(1970);
+	to = StartOfYear(2100);
 	if (!range) {
 		return;
 	}
+	timestamp_t lower, upper;
 	try {
-		auto lower = range->lower ? EvaluateInstant(context, *range->lower->value, from) : from;
-		auto upper = range->upper ? EvaluateInstant(context, *range->upper->value, to) : to;
-		from = lower;
-		to = upper;
-	} catch (std::exception &) {
+		lower = range->lower ? EvaluateInstant(context, *range->lower->value, from) : from;
+		upper = range->upper ? EvaluateInstant(context, *range->upper->value, to) : to;
+	} catch (std::bad_alloc &) {
+		throw;
+	} catch (std::exception &ex) {
+		if (EndsQuery(ErrorData(ex))) {
+			throw;
+		}
 		// a bound that cannot be evaluated when planning (a parameter): the defaults
+		return;
 	}
+	// a single bound outside the defaults: from (to) that bound
+	from = range->lower ? lower : MinValue(from, upper);
+	to = range->upper ? upper : MaxValue(to, lower);
 }
 
 unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const SemanticModel &model,
                                            const ParsedExpression &expanded, const SemanticTimeBucket &bucket,
                                            unique_ptr<ParsedExpression> bucket_value, timestamp_t from,
                                            timestamp_t to) {
-	// coarsened only from UTC buckets of a minute or an hour
-	if (!StringUtil::CIEquals(bucket.zone, "UTC") || UnitRank(bucket.unit) > UnitRank("hour")) {
+	// coarsened only from UTC buckets of a minute or an hour, in the gregorian calendar (another one would read the
+	// start of a bucket, timezone('UTC', h), as a date of its own)
+	auto calendar = GetSessionTimeSetting(context).calendar;
+	if (!StringUtil::CIEquals(bucket.zone, "UTC") || UnitRank(bucket.unit) > UnitRank("hour") ||
+	    !(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
 		return nullptr;
 	}
 	string zone;
