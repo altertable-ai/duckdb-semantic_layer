@@ -488,18 +488,18 @@ bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_
 	if (!Value::IsFinite(from) || !Value::IsFinite(to)) {
 		return false;
 	}
-	// whole UTC days (a superset: ranges relative to now() share their check), over the years ICU covers with whole
-	// offsets (local mean times before 1900; the last rule of a zone repeats after its last transition)
+	// whole UTC days (a superset: ranges relative to now() share their check). Zones kept local mean times before
+	// 1900, and repeat their last rule after their last change: up to 2200 covers it.
 	auto first_day = Timestamp::FromDatetime(Timestamp::GetDate(from), dtime_t(0));
 	auto last_day = Timestamp::FromDatetime(Timestamp::GetDate(to), dtime_t(0));
 	if (last_day < to) {
 		last_day.value += Interval::MICROS_PER_DAY;
 	}
-	auto clamp = [](timestamp_t t) {
-		return MaxValue(StartOfYear(1900), MinValue(StartOfYear(2200), t));
-	};
-	from = clamp(first_day);
-	to = clamp(last_day);
+	if (first_day < StartOfYear(1900)) {
+		return false;
+	}
+	from = MinValue(first_day, StartOfYear(2200));
+	to = MinValue(last_day, StartOfYear(2200));
 	auto key = std::make_tuple(target, from.value, to.value, unit_seconds);
 	auto &cache = GetWholeOffsetsCache();
 	{

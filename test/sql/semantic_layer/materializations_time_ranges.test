@@ -738,3 +738,71 @@ true
 
 statement ok
 SET TimeZone = 'UTC';
+
+# before 1900, zones ran on local mean times: a range reaching before then reads the sources
+statement ok
+CREATE TABLE lmt_events (uuid INT, "timestamp" TIMESTAMPTZ);
+
+statement ok
+INSERT INTO lmt_events VALUES (1, '1799-06-02 00:30+00'), (2, '1850-01-01 04:57+00');
+
+statement ok
+CREATE SEMANTIC VIEW lmt
+  TABLES (events AS lmt_events PRIMARY KEY (uuid))
+  DIMENSIONS (events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW lmt SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW lmt ADD MATERIALIZATION hourly AS DIMENSIONS events.utc_hour METRICS events.event_count;
+
+statement ok
+SET TimeZone = 'Europe/London';
+
+query I
+SELECT sql ILIKE '%lmt__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(lmt DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" < ''1800-01-01'')');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(lmt DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" < '1800-01-01') ORDER BY 1;
+----
+1799-06-02	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query I
+SELECT sql ILIKE '%lmt__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(lmt DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" >= ''1849-01-01'' AND events."timestamp" < ''1851-01-01'')');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(lmt DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count WHERE events."timestamp" >= '1849-01-01' AND events."timestamp" < '1851-01-01') ORDER BY 1;
+----
+1850-01-01	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
