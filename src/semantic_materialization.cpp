@@ -16,11 +16,13 @@
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_catalog_lookup.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_markers.hpp"
 #include "semantic_materialization_internal.hpp"
+#include "semantic_materialization_storage.hpp"
 
 namespace duckdb {
 
@@ -269,6 +271,26 @@ string SourceChangedReason(const SemanticSourceTable &source) {
 	return "source " + source.QualifiedName() + " changed since its last refresh";
 }
 
+//! Adopts a stamp newer than the one `state` knows (the stored tables were refreshed by another instance), unless a
+//! refresh here changed it meanwhile
+void AdoptStoredWatermark(SemanticMaterializationState &state, const map<string, idx_t> &known,
+                          const map<string, idx_t> &stamped) {
+	if (known.size() != stamped.size()) {
+		return;
+	}
+	for (auto &entry : known) {
+		auto other = stamped.find(entry.first);
+		if (other == stamped.end() || other->second < entry.second) {
+			return;
+		}
+	}
+	lock_guard<mutex> guard(state.lock);
+	if (state.stored_watermark == known) {
+		state.watermark = stamped;
+		state.stored_watermark = stamped;
+	}
+}
+
 SourceChanges CollectSourceChanges(ClientContext &context, const SemanticMaterializationSources &sources,
                                    const map<string, idx_t> &watermark) {
 	SourceChanges result;
@@ -304,13 +326,29 @@ SourceChanges CollectSourceChanges(ClientContext &context, const SemanticMateria
 	return result;
 }
 
+//! Whether `context`'s transaction sees snapshot `snapshot` of the catalog of `source`: the snapshots committed after
+//! it started are not visible to it, and reading their changes fails
+bool SnapshotVisible(ClientContext &context, const SemanticSourceTable &source, idx_t snapshot) {
+	BoundAtClause at_clause(Identifier("version"), Value::UBIGINT(snapshot));
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, MakeQualifiedName(source.catalog, source.schema, source.table),
+	                       at_clause, QueryErrorContext());
+	try {
+		return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL) != nullptr;
+	} catch (InvalidInputException &) {
+		// DuckLake: "No snapshot found at version"
+		return false;
+	}
+}
+
 //! The blocks read with the rows inserted into their home table (SemanticMaterializationTail): those whose only
-//! changed source is their home table, which only had rows inserted, and whose states merge. Empty, with
-//! `stale_reason`, when another block changed.
-map<idx_t, SemanticMaterializationTail> PlanTails(const SemanticMaterialization &materialization,
+//! changed source is their home table, which only had rows inserted, and whose states merge, when the stored rows
+//! are stamped (their watermark is known as this transaction sees them) and the inserted rows are visible to it.
+//! Empty, with `stale_reason`, when another block changed.
+map<idx_t, SemanticMaterializationTail> PlanTails(ClientContext &context,
+                                                  const SemanticMaterialization &materialization,
                                                   const SemanticMaterializationSources &sources,
                                                   const map<string, idx_t> &watermark, const SourceChanges &changes,
-                                                  string &stale_reason) {
+                                                  bool stamped, string &stale_reason) {
 	map<idx_t, SemanticMaterializationTail> result;
 	for (idx_t b = 0; b < materialization.blocks.size(); b++) {
 		auto &block = materialization.blocks[b];
@@ -320,7 +358,7 @@ map<idx_t, SemanticMaterializationTail> PlanTails(const SemanticMaterialization 
 				continue;
 			}
 			auto &source = sources.by_table.at(table);
-			bool merges = table == block.home && !entry->second.deleted;
+			bool merges = stamped && table == block.home && !entry->second.deleted;
 			for (auto &atom : block.atoms) {
 				merges = merges && SemanticAggregateKindMerges(atom.kind);
 			}
@@ -328,8 +366,13 @@ map<idx_t, SemanticMaterializationTail> PlanTails(const SemanticMaterialization 
 				stale_reason = SourceChangedReason(source);
 				return {};
 			}
-			result[b] =
-			    SemanticMaterializationTail {source, watermark.at(source.catalog), changes.current.at(source.catalog)};
+			auto current = changes.current.at(source.catalog);
+			if (!SnapshotVisible(context, source, current)) {
+				stale_reason =
+				    "snapshot " + to_string(current) + " of " + source.catalog + " is not visible in this transaction";
+				return {};
+			}
+			result[b] = SemanticMaterializationTail {source, watermark.at(source.catalog), current};
 		}
 	}
 	return result;
@@ -342,7 +385,9 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 	SemanticMaterializationStatus status;
 	auto &state = *materialization.state;
 	map<string, idx_t> watermark;
+	map<string, idx_t> stored_watermark;
 	timestamp_t verified_at;
+	SemanticStoredStamp stamp;
 	{
 		lock_guard<mutex> guard(state.lock);
 		if (!state.built) {
@@ -350,13 +395,25 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 			return status;
 		}
 		watermark = state.watermark;
+		stored_watermark = state.stored_watermark;
 		verified_at = state.verified_at;
 		// a table created by a refresh committed after this transaction started is not visible to it
-		for (auto &table : state.tables) {
-			if (!LookupCatalogEntry(context, CatalogType::TABLE_ENTRY, state.catalog, state.schema, table)) {
-				status.reason = "its table " + table + " is not visible in this transaction";
-				return status;
-			}
+		auto missing = ReadStoredStamp(context, state.catalog, state.schema, state.tables, stamp);
+		if (!missing.empty()) {
+			status.reason = "its table " + missing + " is not visible in this transaction";
+			return status;
+		}
+	}
+	if (stamp.Stamped()) {
+		if (stamp.fingerprint != materialization.fingerprint) {
+			status.reason = "its tables were built from another definition (refresh it)";
+			return status;
+		}
+		if (stamp.watermark != stored_watermark) {
+			// refreshed by another instance, or seen by a transaction older than the last refresh here: the stored
+			// rows are at their stamp
+			watermark = stamp.watermark;
+			AdoptStoredWatermark(state, stored_watermark, stamp.watermark);
 		}
 	}
 	string stale_reason;
@@ -378,7 +435,8 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 		}
 		if (stale_reason.empty()) {
 			// rows were inserted: blocks whose states merge are read with them
-			status.tails = PlanTails(materialization, sources, watermark, changes, stale_reason);
+			status.tails =
+			    PlanTails(context, materialization, sources, watermark, changes, stamp.Stamped(), stale_reason);
 		}
 		if (stale_reason.empty()) {
 			vector<string> tables;

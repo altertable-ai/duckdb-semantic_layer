@@ -101,6 +101,13 @@ SemanticCatalogChanges SemanticChangeTracker::CatalogChanges(const string &catal
 	return changes;
 }
 
+//! Changes of how a table's rows are stored, not of its rows: the change feeds still return each row once, at the
+//! snapshot that inserted it. A rewrite of files with deletions (rewrite_delete) is not one of them: the feeds return
+//! the rows it moved as deleted and inserted again.
+static bool IsStorageChange(const string &kind) {
+	return kind == "merge_adjacent" || kind == "flushed_inlined";
+}
+
 static bool IsSchemaChange(const string &kind) {
 	return StringUtil::StartsWith(kind, "tables_created") || StringUtil::StartsWith(kind, "tables_dropped") ||
 	       StringUtil::StartsWith(kind, "tables_altered") || StringUtil::StartsWith(kind, "schemas_") ||
@@ -117,7 +124,7 @@ SemanticTableChanges SemanticCatalogChanges::RowChanges(const SemanticSourceTabl
 	}
 	SemanticTableChanges result;
 	for (auto &change : changes) {
-		if (IsSchemaChange(change.first) || !ids.count(change.second)) {
+		if (IsSchemaChange(change.first) || IsStorageChange(change.first) || !ids.count(change.second)) {
 			continue;
 		}
 		if (change.first == "tables_inserted_into" || change.first == "inlined_insert") {

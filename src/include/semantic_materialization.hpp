@@ -110,6 +110,10 @@ struct SemanticMaterializationState {
 	bool retired = false;
 	//! Per DuckLake catalog of the sources, the snapshot the materialization is correct at (empty: untracked)
 	map<string, idx_t> watermark;
+	//! The watermark stamped on the stored tables that `watermark` was derived from: `watermark` is later when sources
+	//! were verified unchanged since. Stored tables stamped differently were refreshed elsewhere (another instance) or
+	//! are seen by a transaction older than the last refresh: their own stamp is then their watermark.
+	map<string, idx_t> stored_watermark;
 	//! When the materialization was last known to be fresh
 	timestamp_t verified_at = timestamp_t(0);
 	//! Outcome of the last refresh

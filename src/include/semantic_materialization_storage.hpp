@@ -32,9 +32,32 @@ void WriteMetadata(Connection &connection, const SemanticModel &model, const Sem
 void UpdateMetadata(Connection &connection, const SemanticMaterialization &materialization,
                     const SemanticMaterializationState &state, const map<string, idx_t> &watermark,
                     timestamp_t verified_at, const string &outcome, const string &detail);
+//! What a materialization's stored tables record about themselves (in their comments, written with their rows): the
+//! definition they were built from and the watermark of their rows. Read through a client's catalog, it is what that
+//! client's transaction sees, which the metadata rows (read with a query) are not while a query is being bound.
+struct SemanticStoredStamp {
+	//! Empty: the tables were written before stamps were recorded
+	string fingerprint;
+	map<string, idx_t> watermark;
+
+	bool Stamped() const {
+		return !fingerprint.empty();
+	}
+};
+
+//! Stamps the tables of a materialization (in the transaction writing them)
+void StampMaterializationTables(Connection &connection, const SemanticMaterialization &materialization,
+                                const map<string, idx_t> &watermark);
+//! The stamp of `tables` as `context` sees them (unstamped unless they all have the same one); returns the first
+//! table that is not visible, or empty
+string ReadStoredStamp(ClientContext &context, const string &catalog, const string &schema,
+                       const vector<string> &tables, SemanticStoredStamp &stamp);
+
 //! The staged result of a refresh. Publish it only after its storage transaction commits.
 struct SemanticMaterializationRefreshResult {
 	map<string, idx_t> watermark;
+	//! The watermark stamped on the stored tables once it commits
+	map<string, idx_t> stored_watermark;
 	timestamp_t verified_at;
 	string outcome;
 	string detail;
