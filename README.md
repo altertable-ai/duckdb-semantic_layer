@@ -721,8 +721,9 @@ its ordering key (among the rows where neither is NULL; ties pick any of them, a
 rows of the group. `histogram(x)` and `count(DISTINCT x)` (one argument) store a histogram, the map of each distinct
 non-NULL value of `x` to its number of rows; the roll-up merges the maps (`count(DISTINCT x)` is the number of keys).
 Such a state grows with the number of distinct values per group: it suits per-identity grains (a few sessions per
-person), not coarse ones (the sessions per country per day). Other aggregates (`median`, ...) are stored as they are. Physical table names include a persisted allocation ID,
-so identically named views in different schemas or databases have separate storage; renames keep the same tables.
+person), not coarse ones (the sessions per country per day). Other aggregates (`median`, ...) are stored as they are.
+Physical table names include a persisted allocation ID, so identically named views in different schemas or
+databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
 
 **When a query uses it.** A block of a query is read from a materialization when the materialization stores all of

@@ -202,6 +202,58 @@ endloop
 statement ok
 RESET semantic_view_materializations;
 
+# a new group whose session ids are all NULL: a NULL histogram in the insert tail, then in the incremental MERGE
+statement ok
+INSERT INTO pa.main.events VALUES ('e7', 'd9', 'i3', NULL);
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.distinct_id METRICS events.visits, events.event_count) ORDER BY 1;
+----
+d1	2	3
+d2	1	1
+d3	1	1
+d9	0	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	3
+i2	0
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION identity_events INCREMENTAL;
+----
+Materialization identity_events refreshed (INCREMENTAL: 1 group(s) changed).
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.distinct_id METRICS events.visits, events.event_count) ORDER BY 1;
+----
+d1	2	3
+d2	1	1
+d3	1	1
+d9	0	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
 query I
 SELECT sql ILIKE '%product_analytics__identity_events%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
 ----

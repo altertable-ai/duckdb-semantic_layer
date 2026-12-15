@@ -23,6 +23,7 @@ CREATE SEMANTIC VIEW shop
     o.max_amount AS MAX(amount),
     o.min_amount AS MIN(amount),
     o.distinct_customers AS COUNT(DISTINCT customer_id),
+    o.median_amount AS median(amount),
     o.last_day_revenue NON ADDITIVE BY (o.day) AS SUM(amount),
     c.customer_count AS COUNT(*),
     revenue_per_customer AS o.revenue / c.customer_count
@@ -31,7 +32,7 @@ CREATE SEMANTIC VIEW shop
 statement ok
 ALTER SEMANTIC VIEW shop ADD MATERIALIZATION fine AS
   DIMENSIONS c.segment, c.country, o.day
-  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers;
+  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount;
 
 statement ok
 SET VARIABLE shop__fine__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'fine');
@@ -39,7 +40,7 @@ SET VARIABLE shop__fine__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATI
 query IIIIIIII
 SELECT name, dimensions, metrics, refresh_mode, incremental, not_incremental_reason, last_refresh, len(tables) FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop);
 ----
-fine	[c.segment, c.country, o.day]	[o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers]	AUTO	false	logical table "o" reads memory.main.orders, which is not a DuckLake table	FULL	1
+fine	[c.segment, c.country, o.day]	[o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount]	AUTO	false	logical table "o" reads memory.main.orders, which is not a DuckLake table	FULL	1
 
 # the stored state: per group, the number of rows and the state of every aggregate (AVG as sum + count, ...)
 query IIIIIII
@@ -128,6 +129,13 @@ pro	2
 retail	2
 NULL	1
 
+query II
+SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.median_amount) ORDER BY 1 NULLS LAST;
+----
+pro	50.50
+retail	10.00
+NULL	7.00
+
 # the customers block of a derived metric is computed from the sources
 query II
 SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS revenue_per_customer) ORDER BY 1 NULLS LAST;
@@ -140,6 +148,18 @@ endloop
 
 statement ok
 RESET semantic_view_materializations;
+
+# an opaque aggregate (median) is answered from the materialization at its own grain only: a coarser query reads the
+# sources
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country, o.day METRICS o.median_amount)');
+----
+true
+
+query I
+SELECT sql NOT ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.median_amount)');
+----
+true
 
 query II
 SELECT sql ILIKE '%shop__fine__0%', sql ILIKE '%GROUP BY __sv_mat.__sv_d0, __sv_mat.__sv_d1, __sv_mat.__sv_d2%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country, o.day METRICS o.distinct_customers)');
