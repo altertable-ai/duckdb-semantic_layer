@@ -2,9 +2,10 @@
 """Time the product analytics reads from the materialization and from the sources.
 
 Runs benchmark/semantic_layer/product_analytics.sql in --dir (events, identities and merges in a local DuckLake, the
-semantic view and the identity_events_hourly materialization), then the People list in a 30-day range, a 30-bucket
-sparkline and the people per Paris day with semantic_view_materializations on and off, alternating, with the CLI
-.timer. Checks that both paths return the same rows and that the materialization is read only when enabled.
+semantic view and the identity_events_hourly materialization), then the People list in a 30-day range, the per-person
+30-day sparklines (and their 30-row total) and the people per Paris day, with semantic_view_materializations on and
+off, alternating, with the CLI .timer. Checks that both paths return the same rows and that the materialization is
+read only when enabled.
 --dir must not contain product_analytics.ducklake.
 """
 
@@ -25,7 +26,11 @@ QUERIES = [
     ("people_list_30_days", "UTC",
      "SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, "
      f"identities.last_event_at, identities.visits METRICS events.event_count WHERE {RANGE})"),
-    ("sparkline_30_days", "UTC",
+    ("sparklines_30_days", "UTC",
+     "SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, "
+     "date_trunc('day', events.\"timestamp\") AS day "
+     f"METRICS events.event_count, events.visits WHERE {RANGE})"),
+    ("sparkline_total_30_days", "UTC",
      "SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc('day', events.\"timestamp\") AS day "
      f"METRICS events.event_count, events.visits WHERE {RANGE})"),
     ("people_per_paris_day", "Europe/Paris",

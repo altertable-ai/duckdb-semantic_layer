@@ -280,34 +280,40 @@ The script saves the generated SQL and raw CLI output in `--dir/benchmark.sql` a
 ## Product analytics reads
 
 The recommended product analytics materialization (README, "Materializations"): `identity_events_hourly` stores the
-event count and the exact visits (a histogram of session ids) per `(distinct_id, identity_uuid, UTC hour)`. Data
-(`benchmark/semantic_layer/product_analytics.sql`, in a local DuckLake): 10,000,000 events over 90 days, 100,000
-identities, 200,000 distinct ids (every 20th merged into another identity), 1,000,000 sessions of about 10 events each
-within 30 minutes. The materialization holds 1,406,697 rows and took 0.83 s to build. The semantic view is the one of
-the README, with the identity resolved by a private fact.
+event count, the exact visits (a histogram of session ids) and the first and last event time per
+`(distinct_id, identity_uuid, UTC hour)`. Data (`benchmark/semantic_layer/product_analytics.sql`, in a local DuckLake):
+10,000,000 events over 90 days, 100,000 identities, 200,000 distinct ids (every 20th merged into another identity),
+1,000,000 sessions of about 10 events each within 30 minutes. The materialization holds 1,406,697 rows and took 1.2 s
+to build. The semantic view is the one of the README, with the identity resolved by a private fact, and
+`identities.first_event_at` / `last_event_at` / `visits` aggregating dimensions.
 
-DuckDB v1.5.5 + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-15. Timings are medians of 5 runs
-per path (CLI `.timer`), alternating `SET semantic_view_materializations = false` and `true` and including parsing,
-binding and freshness checks; both paths returned the same rows, and `semantic_view_sql()` confirmed that only the
-second read the materialization.
+DuckDB v2.0.1 (the pinned submodule) + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-15, with the
+whole-bucket range bounds pushed into the scan of the stored rows. Timings are medians of 5 runs per path (CLI
+`.timer`), alternating `SET semantic_view_materializations = false` and `true` and including parsing, binding and
+freshness checks; both paths returned the same rows, and `semantic_view_sql()` confirmed that only the second read the
+materialization.
 
 | Query | Rows | From sources (ms) | From materialization (ms) | Speedup |
 |---|---:|---:|---:|---:|
-| People list, 30 days: `identities.uuid, first_event_at, last_event_at, visits` + `events.event_count` | 91,787 | 355 | 136 | 2.6x |
-| Sparkline, 30 daily buckets: `events.event_count, events.visits` | 30 | 62 | 61 | 1.0x |
-| People per Paris day, 90 days: `metric_time.day` + `events.people` | 91 | 217 | 54 | 4.0x |
+| People list, 30 days: `identities.uuid, first_event_at, last_event_at, visits` + `events.event_count` | 91,787 | 739 | 200 | 3.7x |
+| Sparklines, per person and day over 30 days: `identities.uuid, date_trunc('day', ...)` + `events.event_count, events.visits` | 319,093 | 160 | 81 | 2.0x |
+| Sparkline total, 30 daily buckets: `events.event_count, events.visits` | 30 | 75 | 66 | 1.1x |
+| People per Paris day, 90 days: `metric_time.day` + `events.people` | 91 | 271 | 72 | 3.8x |
 
-The gains are modest on this data and the sparkline gains nothing: DuckDB scans and aggregates the 10M local events in
-tens to hundreds of milliseconds, and the materialization still holds 1.4M rows (the sessions are short, so each
-makes one or two groups). The People list also merges the `identities.visits` histograms of every person from the
-stored rows. These are local measurements on one synthetic workload (not investigated further: the edge reads of
-the range, the histogram merge and the per-person subquery were not timed separately); a source slower to scan than
-local files, or more events per group, would favour the materialization more.
+The gains are moderate: DuckDB scans and aggregates the 10M local events in a fraction of a second, and the
+materialization still holds 1.4M rows (the sessions are short, so each makes one or two groups). What remains in the
+materialized reads is the merge of the stored histograms (`__sv_histogram_merge`) for the visits and distinct people,
+and the scan of the stored rows of the range. The partial-bucket edges of a range are not scanned: for bounds aligned on
+a stored bucket (here, midnight UTC) their sub-selects over the events fold to an empty result at execution, so no
+event is read. Before the whole-bucket range bounds were pushed into the scan of the stored rows, these reads also scanned
+the whole materialization. The 30-row total gains nothing: it is as cheap from the events as from the stored rows. These
+are local measurements on one synthetic workload; a source slower to scan than local files, or more events per group,
+would favour the materialization more.
 
 ```bash
 VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make
 python3 scripts/bench_product_analytics.py --dir /tmp/semantic_product_analytics --events 10000000 --runs 5
 ```
 
-The script runs `product_analytics.sql` in `--dir` (`SV_PA_EVENTS` sets the number of events), then the three queries,
+The script runs `product_analytics.sql` in `--dir` (`SV_PA_EVENTS` sets the number of events), then the four queries,
 and saves the generated script and CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.

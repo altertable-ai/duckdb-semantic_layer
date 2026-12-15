@@ -35,9 +35,7 @@ SELECT 'd' || range AS distinct_id,
 FROM range(0, getvariable('distinct_ids'), 20);
 
 CREATE TABLE pa.main.identities AS
-SELECT 'i' || range AS uuid, range % 3 = 0 AS is_identified,
-       TIMESTAMPTZ '2026-01-01 00:00:00+00' AS first_event_at,
-       TIMESTAMPTZ '2026-03-31 00:00:00+00' AS last_event_at
+SELECT 'i' || range AS uuid, range % 3 = 0 AS is_identified
 FROM range(getvariable('identities'));
 
 CREATE SEMANTIC VIEW product_analytics
@@ -57,16 +55,18 @@ CREATE SEMANTIC VIEW product_analytics
     events.utc_hour           AS date_trunc('hour', timezone('UTC', events."timestamp")),
     identities.uuid           AS identities.uuid,
     identities.is_identified  AS identities.is_identified,
-    identities.first_event_at AS identities.first_event_at,
-    identities.last_event_at  AS identities.last_event_at,
+    identities.first_event_at AS min(events."timestamp"),
+    identities.last_event_at  AS max(events."timestamp"),
     identities.visits         AS count(DISTINCT events.session_id))
   METRICS (
     events.event_count AS count(*),
     events.visits      AS count(DISTINCT events.session_id),
+    events.first_event_at AS min(events."timestamp"),
+    events.last_event_at  AS max(events."timestamp"),
     events.people      AS count(DISTINCT identities.uuid));
 
 .timer on
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN pa
   AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits;
+     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
 .timer off
