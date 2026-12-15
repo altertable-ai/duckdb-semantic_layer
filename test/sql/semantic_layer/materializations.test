@@ -110,7 +110,7 @@ pro	101.00
 retail	35.50
 NULL	7.00
 
-# COUNT(DISTINCT) cannot be rolled up: answered from the materialization only at its own grain
+# COUNT(DISTINCT) is stored as a histogram: answered at the materialization's own grain and rolled up
 query IIII
 SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country, o.day METRICS o.distinct_customers) ORDER BY ALL;
 ----
@@ -147,7 +147,7 @@ SELECT sql ILIKE '%shop__fine__0%', sql ILIKE '%GROUP BY __sv_mat.__sv_d0, __sv_
 true	true
 
 query I
-SELECT sql NOT ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.distinct_customers)');
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.distinct_customers)');
 ----
 true
 

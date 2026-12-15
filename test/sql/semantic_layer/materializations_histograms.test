@@ -164,3 +164,116 @@ statement error
 SELECT __sv_histogram_add(CAST(MAP {1: 1} AS MAP(INT, UBIGINT)), CAST(MAP {'a': 1} AS MAP(VARCHAR, UBIGINT)));
 ----
 same type
+
+# count(DISTINCT x) and histogram(x) are stored as a histogram, rolled up, and serve aggregating dimensions
+statement ok
+CREATE TABLE events (uuid INT, distinct_id VARCHAR, identity_uuid VARCHAR, session_id VARCHAR, event VARCHAR);
+
+statement ok
+INSERT INTO events VALUES
+  (1, 'd1', 'i1', 's1', '$pageview'), (2, 'd1', 'i1', 's1', 'click'), (3, 'd2', 'i1', 's1', '$pageview'),
+  (4, 'd2', 'i1', 's2', 'click'), (5, 'd3', 'i2', 's3', '$pageview'), (6, 'd3', 'i2', NULL, 'click');
+
+statement ok
+CREATE TABLE identities (uuid VARCHAR);
+
+statement ok
+INSERT INTO identities VALUES ('i1'), ('i2'), ('i3');
+
+statement ok
+CREATE SEMANTIC VIEW hv
+  TABLES (events AS events PRIMARY KEY (uuid), identities AS identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (events (identity_uuid) REFERENCES identities)
+  DIMENSIONS (
+    events.distinct_id AS events.distinct_id,
+    events.identity_uuid AS events.identity_uuid,
+    identities.uuid AS identities.uuid,
+    identities.visits AS count(DISTINCT events.session_id))
+  METRICS (
+    events.visits AS count(DISTINCT events.session_id),
+    events.pageview_visits AS count(DISTINCT events.session_id) FILTER (WHERE events.event = '$pageview'),
+    events.session_hist AS histogram(events.session_id));
+
+statement ok
+ALTER SEMANTIC VIEW hv SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW hv ADD MATERIALIZATION by_identity AS DIMENSIONS events.distinct_id, events.identity_uuid METRICS events.visits, events.pageview_visits, events.session_hist;
+
+query I
+SELECT sql ILIKE '%__sv_histogram_merge%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS events.identity_uuid METRICS events.visits, events.pageview_visits, events.session_hist)');
+----
+true
+
+query I
+SELECT sql ILIKE '%__sv_histogram_merge%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS identities.uuid, identities.visits)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query IIII
+SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS events.identity_uuid METRICS events.visits, events.pageview_visits, events.session_hist) ORDER BY 1;
+----
+i1	2	1	{s1=3, s2=1}
+i2	1	1	{s3=1}
+
+query I
+SELECT * FROM SEMANTIC_VIEW(hv METRICS events.visits);
+----
+3
+
+query II
+SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	2
+i2	1
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# a group whose session ids are all NULL: no distinct values, no histogram
+statement ok
+CREATE TABLE null_events (uuid INT, distinct_id VARCHAR, session_id VARCHAR);
+
+statement ok
+INSERT INTO null_events VALUES (1, 'd4', NULL), (2, 'd5', 's9');
+
+statement ok
+CREATE SEMANTIC VIEW nv
+  TABLES (e AS null_events PRIMARY KEY (uuid))
+  DIMENSIONS (e.distinct_id AS e.distinct_id)
+  METRICS (e.visits AS count(DISTINCT e.session_id), e.session_hist AS histogram(e.session_id));
+
+statement ok
+ALTER SEMANTIC VIEW nv SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW nv ADD MATERIALIZATION by_id AS DIMENSIONS e.distinct_id METRICS e.visits, e.session_hist;
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(nv DIMENSIONS e.distinct_id METRICS e.visits, e.session_hist) ORDER BY 1;
+----
+d4	0	NULL
+d5	1	{s9=1}
+
+query II
+SELECT * FROM SEMANTIC_VIEW(nv METRICS e.visits, e.session_hist);
+----
+1	{s9=1}
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;

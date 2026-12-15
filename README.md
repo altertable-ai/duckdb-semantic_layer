@@ -718,8 +718,10 @@ group of the materialization's dimensions and holds the *state* of every aggrega
 that coarser queries and incremental refreshes stay exact: `SUM` stores a sum and a count, `AVG` a sum and a count,
 `COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
 its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
-rows of the group. Other aggregates
-(`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. Physical table names include a persisted allocation ID,
+rows of the group. `histogram(x)` and `count(DISTINCT x)` (one argument) store a histogram, the map of each distinct
+non-NULL value of `x` to its number of rows; the roll-up merges the maps (`count(DISTINCT x)` is the number of keys).
+Such a state grows with the number of distinct values per group: it suits per-identity grains (a few sessions per
+person), not coarse ones (the sessions per country per day). Other aggregates (`median`, ...) are stored as they are. Physical table names include a persisted allocation ID,
 so identically named views in different schemas or databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
 
@@ -807,8 +809,9 @@ metadata, reads their inserted and deleted rows since the last refresh (`ducklak
   SUM(orders.amount))` aggregated again by `AVG(customers.order_total)`) recompute, as of before and as of now, the
   rows whose nested aggregation reads them; here too `AUTO` rebuilds the block instead;
 - `SUM`, `COUNT` and `AVG` states are updated arithmetically; groups whose row count drops to zero disappear;
-- `MIN` / `MAX` merge new rows directly, and groups that lost rows are recomputed from the sources, like every
-  affected group of an aggregate stored as is.
+- `MIN` / `MAX`, `arg_min` / `arg_max` and the histograms of `histogram(x)` / `count(DISTINCT x)` merge new rows
+  directly, and groups that lost rows are recomputed from the sources, like every affected group of an aggregate
+  stored as is.
 
 A refresh falls back to a full rebuild (or fails in `INCREMENTAL` mode) when a source is not a DuckLake table, a
 dimension aggregates other rows, a metric uses a subquery, a replaceable SQL macro, or a nested aggregation of anything but the columns of a

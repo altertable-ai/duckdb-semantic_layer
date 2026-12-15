@@ -85,17 +85,17 @@ SELECT sql ILIKE '%shop__incr__0%' OR sql ILIKE '%shop__full_copy__0%' FROM sema
 ----
 true
 
-# a changed source makes them stale: the sources are read until the next refresh
+# inserted rows are merged at query time: every state (count(DISTINCT) included) merges
 statement ok
 INSERT INTO lake.orders VALUES (7, 2, 4.50, 1);
 
 query II
-SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'incr';
+SELECT usable, not_usable_reason ILIKE 'reads the rows inserted into lake.main.orders since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'incr';
 ----
-false	source lake.main.orders changed since its last refresh
+true	true
 
 query I
-SELECT sql NOT ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue)');
+SELECT sql ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue)');
 ----
 true
 
