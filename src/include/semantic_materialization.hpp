@@ -158,12 +158,9 @@ public:
 	//! What its tables hold (a hash of the queries building them): stored tables with the same fingerprint, at a
 	//! known watermark, can be reattached as they are
 	string fingerprint;
-	//! The time setting its stored values are computed in (its definition's), and whether they depend on it: the
-	//! materialization is built, refreshed and read in that setting. `time_zone_reason` is the first expression that
-	//! depends on it.
-	SemanticTimeSetting time_setting;
-	bool time_zone_dependent = false;
-	string time_zone_reason;
+	//! How its stored values depend on the time setting (its definition's TIME_ZONE, else that of the session that
+	//! defined it), or null when they do not
+	unique_ptr<SemanticTimeDependency> time_dependency;
 
 	shared_ptr<SemanticMaterializationState> state;
 

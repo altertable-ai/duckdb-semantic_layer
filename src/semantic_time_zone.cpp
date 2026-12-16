@@ -121,4 +121,17 @@ void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting
 	}
 }
 
+SemanticTimeSettingScope::SemanticTimeSettingScope(Connection &connection, const SemanticTimeSetting &setting)
+    : connection(connection), previous(GetSessionTimeSetting(*connection.context)) {
+	ApplyTimeSetting(connection, setting);
+}
+
+SemanticTimeSettingScope::~SemanticTimeSettingScope() {
+	try {
+		ApplyTimeSetting(connection, previous);
+	} catch (...) { // NOLINT: a destructor does not throw
+		// SET fails only on a connection that can no longer run statements: the work sharing it fails as well
+	}
+}
+
 } // namespace duckdb

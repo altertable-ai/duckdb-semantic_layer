@@ -34,8 +34,23 @@ string SemanticMaterialization::TableName(idx_t block) const {
 	       QuoteIdentifier(state->tables[block]);
 }
 
+//! The time setting the stored values are computed in, when they depend on it (`reason`, in a session with one): the
+//! definition's TIME_ZONE, else the session's, with the session's Calendar when the definition records none
+static unique_ptr<SemanticTimeDependency>
+ResolveTimeDependency(ClientContext &context, const ParsedSemanticMaterialization &parsed, string reason) {
+	auto session = GetSessionTimeSetting(context);
+	if (reason.empty() || session.Empty()) {
+		return nullptr;
+	}
+	auto result = make_uniq<SemanticTimeDependency>();
+	result->setting.time_zone = parsed.time_zone.empty() ? session.time_zone : parsed.time_zone;
+	result->setting.calendar = parsed.calendar.empty() ? session.calendar : parsed.calendar;
+	result->reason = std::move(reason);
+	return result;
+}
+
 shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &context, SemanticModel &model,
-                                                                ParsedSemanticMaterialization &parsed) {
+                                                                const ParsedSemanticMaterialization &parsed) {
 	auto what = "Invalid materialization \"" + parsed.name + "\"";
 	SemanticQueryCompiler compiler(model, context);
 	SemanticAnalyzer analyzer(model, context);
@@ -172,6 +187,7 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 	result->storage_schema = parsed.storage_schema.empty() ? SEMANTIC_MATERIALIZATION_SCHEMA : parsed.storage_schema;
 	// the fingerprint: the queries that build the tables (same queries, same content at the same snapshots)
 	string queries;
+	string time_zone_reason;
 	for (idx_t b = 0; b < result->blocks.size(); b++) {
 		auto &block = result->blocks[b];
 		auto states = compiler.CompileStates(result->spec, b, [&](idx_t atom, const FunctionExpression &compiled) {
@@ -179,39 +195,37 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		});
 		queries += states->ToString();
 		queries += ";";
-		if (result->time_zone_reason.empty()) {
-			result->time_zone_reason = FindTimeZoneDependency(context, *states);
+		if (time_zone_reason.empty()) {
+			time_zone_reason = FindTimeZoneDependency(context, *states);
 		}
 	}
-	// the time setting: an explicit TIME_ZONE, else the session's when the stored values depend on it
-	auto session = GetSessionTimeSetting(context);
-	result->time_zone_dependent = !result->time_zone_reason.empty() && !session.Empty();
-	if (result->time_zone_dependent) {
-		if (parsed.time_zone.empty()) {
-			parsed.time_zone = session.time_zone;
-			parsed.calendar = session.calendar;
-		} else if (parsed.calendar.empty()) {
-			parsed.calendar = session.calendar;
-		}
-	}
-	result->time_setting = SemanticTimeSetting {parsed.time_zone, parsed.calendar};
-	if (!result->time_setting.Empty()) {
-		queries += "TimeZone=" + result->time_setting.time_zone + ";Calendar=" + result->time_setting.calendar + ";";
+	result->time_dependency = ResolveTimeDependency(context, parsed, std::move(time_zone_reason));
+	if (result->time_dependency) {
+		auto &setting = result->time_dependency->setting;
+		queries += "TimeZone=" + setting.time_zone + ";Calendar=" + setting.calendar + ";";
 	}
 	result->fingerprint = StringUtil::Format("%016llx", static_cast<uint64_t>(Hash(queries.c_str(), queries.size())));
 	result->state = make_shared_ptr<SemanticMaterializationState>();
 	return result;
 }
 
+void RecordSemanticTimeSetting(ParsedSemanticMaterialization &parsed, const SemanticMaterialization &materialization) {
+	if (materialization.time_dependency) {
+		parsed.time_zone = materialization.time_dependency->setting.time_zone;
+		parsed.calendar = materialization.time_dependency->setting.calendar;
+	}
+}
+
 void PlanSemanticMaterializations(ClientContext &context, SemanticModel &model) {
 	case_insensitive_set_t names;
-	// the definition records the time setting of the materializations depending on it
 	for (auto &parsed : model.definition->materializations) {
 		if (!names.insert(parsed.name).second) {
 			throw BinderException("Invalid semantic view \"%s\": duplicate materialization \"%s\"", model.Name().name,
 			                      parsed.name);
 		}
-		model.materializations.push_back(PlanSemanticMaterialization(context, model, parsed));
+		auto materialization = PlanSemanticMaterialization(context, model, parsed);
+		RecordSemanticTimeSetting(parsed, *materialization);
+		model.materializations.push_back(std::move(materialization));
 	}
 }
 
@@ -415,17 +429,18 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 			return status;
 		}
 		// the stored values are computed in the recorded setting: a session with another one reads the sources
-		if (materialization.time_zone_dependent) {
+		if (materialization.time_dependency) {
 			auto session = GetSessionTimeSetting(context);
-			auto &recorded = materialization.time_setting;
+			auto &dependency = *materialization.time_dependency;
+			auto &recorded = dependency.setting;
 			if (!StringUtil::CIEquals(session.time_zone, recorded.time_zone)) {
 				status.reason = "it stores values computed in time zone " + recorded.time_zone + " (" +
-				                materialization.time_zone_reason + "); this session's TimeZone is " + session.time_zone;
+				                dependency.reason + "); this session's TimeZone is " + session.time_zone;
 				return status;
 			}
 			if (!StringUtil::CIEquals(session.calendar, recorded.calendar)) {
 				status.reason = "it stores values computed with calendar " + recorded.calendar + " (" +
-				                materialization.time_zone_reason + "); this session's Calendar is " + session.calendar;
+				                dependency.reason + "); this session's Calendar is " + session.calendar;
 				return status;
 			}
 		}

@@ -29,6 +29,14 @@ struct SemanticTimeSetting {
 	string ToString() const;
 };
 
+//! How the stored values of a materialization depend on the time setting
+struct SemanticTimeDependency {
+	//! The setting they are computed in (and built, refreshed and read in)
+	SemanticTimeSetting setting;
+	//! The first expression whose value depends on it
+	string reason;
+};
+
 //! The TimeZone / Calendar settings of the session; empty when the TimeZone setting does not exist
 SemanticTimeSetting GetSessionTimeSetting(ClientContext &context);
 
@@ -39,5 +47,20 @@ string FindTimeZoneDependency(ClientContext &context, const SelectStatement &sta
 
 //! Runs SET TimeZone and SET Calendar on `connection` (skipping an empty one), throwing the query's error
 void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting);
+
+//! Sets the TimeZone and Calendar of a connection shared with other work (ApplyTimeSetting) for the scope's lifetime,
+//! then sets back those it had
+class SemanticTimeSettingScope {
+public:
+	SemanticTimeSettingScope(Connection &connection, const SemanticTimeSetting &setting);
+	~SemanticTimeSettingScope();
+
+	SemanticTimeSettingScope(const SemanticTimeSettingScope &) = delete;
+	SemanticTimeSettingScope &operator=(const SemanticTimeSettingScope &) = delete;
+
+private:
+	Connection &connection;
+	SemanticTimeSetting previous;
+};
 
 } // namespace duckdb

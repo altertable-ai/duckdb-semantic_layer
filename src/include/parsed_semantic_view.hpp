@@ -193,8 +193,9 @@ struct ParsedSemanticMaterialization {
 	//! IN <database>[.<schema>]: where its tables are stored (empty: the semantic view's database)
 	string storage_catalog;
 	string storage_schema;
-	//! TIME_ZONE = '<zone>', or the TimeZone of the session that planned it when it stores zone-dependent values
-	//! (empty: none, see semantic_time_zone.hpp), and the Calendar it is read with
+	//! TIME_ZONE = '<zone>', or the TimeZone of the session that defined it when it stores zone-dependent values
+	//! (empty: none, see semantic_time_zone.hpp), and the Calendar it is read with: recorded when it is planned
+	//! (RecordSemanticTimeSetting)
 	string time_zone;
 	string calendar;
 

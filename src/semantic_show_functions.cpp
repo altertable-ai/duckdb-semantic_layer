@@ -374,8 +374,8 @@ static unique_ptr<FunctionData> ShowMaterializationsBind(ClientContext &context,
 			    {Value(name.catalog), Value(name.schema), Value(name.name), Value(materialization->name),
 			     StringList(materialization->dimension_names), StringList(materialization->metric_names),
 			     Value(SemanticRefreshModeToString(materialization->refresh_mode)),
-			     materialization->time_zone_dependent ? Value(materialization->time_setting.ToString())
-			                                          : Value(LogicalType::VARCHAR),
+			     materialization->time_dependency ? Value(materialization->time_dependency->setting.ToString())
+			                                      : Value(LogicalType::VARCHAR),
 			     Value::BOOLEAN(materialization->incremental), OptionalString(materialization->incremental_reason),
 			     Value(materialization->storage_catalog + "." + materialization->storage_schema), StringList(tables),
 			     OptionalString(state.last_refresh), OptionalString(state.last_refresh_detail),

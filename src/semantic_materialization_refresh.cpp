@@ -664,8 +664,10 @@ SemanticMaterializationRefreshResult BuildSemanticMaterialization(ClientContext 
                                                                   const SemanticModel &model,
                                                                   SemanticMaterialization &materialization) {
 	auto &state = *materialization.state;
-	if (!materialization.time_setting.Empty()) {
-		ApplyTimeSetting(connection, materialization.time_setting);
+	// `connection` is that of the whole storage change: the materialization's setting is set for its build only
+	unique_ptr<SemanticTimeSettingScope> time_setting;
+	if (materialization.time_dependency) {
+		time_setting = make_uniq<SemanticTimeSettingScope>(connection, materialization.time_dependency->setting);
 	}
 	if (Catalog::GetCatalog(context, Identifier(materialization.storage_catalog)).GetAttached().IsReadOnly()) {
 		throw BinderException("database \"%s\" is read-only", materialization.storage_catalog);
@@ -716,8 +718,8 @@ string RefreshSemanticMaterialization(ClientContext &context, const SemanticMode
 		}
 	}
 	Connection connection(*context.db);
-	if (!materialization.time_setting.Empty()) {
-		ApplyTimeSetting(connection, materialization.time_setting);
+	if (materialization.time_dependency) {
+		ApplyTimeSetting(connection, materialization.time_dependency->setting);
 	}
 	connection.BeginTransaction();
 	auto result = MaterializationRefresh(context, model, materialization, connection).Refresh(mode);
