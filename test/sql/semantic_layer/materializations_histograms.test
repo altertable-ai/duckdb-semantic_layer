@@ -1,5 +1,5 @@
 # name: test/sql/semantic_layer/materializations_histograms.test
-# description: __sv_histogram_merge / __sv_histogram_add key-wise sum MAP(K, UBIGINT) histograms
+# description: __sv_histogram_merge / __sv_histogram_add / __sv_histogram_distinct merge MAP(K, UBIGINT) histograms
 # group: [semantic_layer]
 
 require semantic_layer
@@ -105,7 +105,49 @@ SELECT g, __sv_histogram_merge(h) FROM (VALUES
 1	{1=2, 2=1}
 2	{9=4}
 
+# __sv_histogram_distinct: cardinality(__sv_histogram_merge(h)), NULL without a non-NULL map
+query III
+SELECT __sv_histogram_distinct(h), __sv_histogram_distinct(h) FILTER (WHERE g = 'b'), cardinality(__sv_histogram_merge(h))
+FROM (SELECT g, histogram(x) AS h FROM (VALUES (1, 'a'), (1, 'a'), (3, 'a'), (1, 'b'), (2, 'b'), (NULL, 'c')) t(x, g) GROUP BY g);
+----
+3	2	3
+
+query III
+SELECT __sv_histogram_distinct(CAST(NULL AS MAP(INT, UBIGINT))), __sv_histogram_distinct(CAST(MAP {} AS MAP(INT, UBIGINT))),
+       __sv_histogram_distinct(h) FROM (SELECT histogram(x) AS h FROM (VALUES ('z'), ('a'), ('z')) t(x) UNION ALL SELECT NULL);
+----
+NULL	0	2
+
+# many keys and groups, across the deduplications of the key vector and the combines of the threads
+query I
+SELECT (SELECT __sv_histogram_distinct(h) FROM (SELECT histogram(x) AS h FROM (SELECT i, (i * 7 + j) % 1000 AS x FROM range(10000) r(i), range(100) s(j)) GROUP BY i))
+     = (SELECT count(DISTINCT (i * 7 + j) % 1000) FROM range(10000) r(i), range(100) s(j));
+----
+true
+
+query I
+SELECT count(*) FROM (
+    SELECT g, __sv_histogram_distinct(h) AS d, cardinality(__sv_histogram_merge(h)) AS c
+    FROM (SELECT i % 500 AS g, i, histogram(x) AS h FROM (SELECT i, (i * 13 + j * 7) % 3000 AS x FROM range(20000) r(i), range(30) s(j)) GROUP BY ALL)
+    GROUP BY g) WHERE d IS DISTINCT FROM c;
+----
+0
+
+query II
+SELECT g, __sv_histogram_distinct(h) FROM (VALUES
+    (1, CAST(MAP {'a': 1} AS MAP(VARCHAR, UBIGINT))),
+    (1, CAST(MAP {'a': 1, 'b': 1} AS MAP(VARCHAR, UBIGINT))),
+    (2, CAST(NULL AS MAP(VARCHAR, UBIGINT)))) t(g, h) GROUP BY g ORDER BY g;
+----
+1	2
+2	NULL
+
 # binder errors
+statement error
+SELECT __sv_histogram_distinct(MAP {1: 'x'});
+----
+expects a MAP
+
 statement error
 SELECT __sv_histogram_merge(MAP {1: 'x'});
 ----
@@ -206,7 +248,7 @@ SELECT sql ILIKE '%__sv_histogram_merge%' AND sql NOT ILIKE '%main.events AS%' F
 true
 
 query I
-SELECT sql ILIKE '%__sv_histogram_merge%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS identities.uuid, identities.visits)');
+SELECT sql ILIKE '%__sv_histogram_distinct%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(hv DIMENSIONS identities.uuid, identities.visits)');
 ----
 true
 

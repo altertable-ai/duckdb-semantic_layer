@@ -9,6 +9,8 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 namespace {
@@ -16,6 +18,36 @@ namespace {
 //! A histogram keyed by the sort key bytes of its keys (ascending, NULLs last), so that iterating it yields the keys in
 //! the order `histogram` outputs them
 using SortKeyHistogram = map<string, uint64_t>;
+
+//! The distinct keys of merged histograms, as sort key bytes: appended to a contiguous vector and deduplicated when it
+//! fills up and when read, which is much cheaper than a node-based set when a group merges a few keys per row
+class DistinctSortKeys {
+public:
+	void Add(const string_t &key) {
+		if (keys.size() == keys.capacity() && keys.size() >= 64) {
+			Deduplicate();
+		}
+		keys.emplace_back(key.GetData(), key.GetSize());
+	}
+	void Add(const DistinctSortKeys &other) {
+		keys.insert(keys.end(), other.keys.begin(), other.keys.end());
+		if (keys.size() >= 64) {
+			Deduplicate();
+		}
+	}
+	idx_t Count() {
+		Deduplicate();
+		return keys.size();
+	}
+
+private:
+	void Deduplicate() {
+		std::sort(keys.begin(), keys.end());
+		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+	}
+
+	vector<string> keys;
+};
 
 OrderModifiers HistogramKeyModifiers() {
 	return OrderModifiers(OrderType::ASCENDING, OrderByNullType::NULLS_LAST);
@@ -59,6 +91,18 @@ public:
 				throw OutOfRangeException("__sv_histogram: a count overflows UBIGINT");
 			}
 			count += values[value_idx];
+		}
+	}
+
+	//! Appends the keys of the entries of the (non-NULL) map at the row to the target, as AddTo would add them
+	void AddKeysTo(idx_t row, DistinctSortKeys &target) const {
+		auto &entry = entries[map_format.sel->get_index(row)];
+		for (idx_t i = entry.offset; i < entry.offset + entry.length; i++) {
+			if (!value_format.validity.RowIsValid(value_format.sel->get_index(i))) {
+				continue;
+			}
+			auto &key = sort_key_data[i];
+			target.Add(key);
 		}
 	}
 
@@ -219,6 +263,85 @@ AggregateFunction HistogramMergeFunction() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// __sv_histogram_distinct
+// ---------------------------------------------------------------------------------------------------------------
+
+//! The number of keys of the merged histograms: cardinality(__sv_histogram_merge(m)), without ordering the keys or
+//! writing the merged map (the read of a stored count(DISTINCT x))
+struct HistogramDistinctState {
+	//! NULL until a non-NULL map is seen
+	DistinctSortKeys *keys;
+};
+
+struct HistogramDistinctOperation {
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.keys;
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.keys) {
+			return;
+		}
+		if (!target.keys) {
+			target.keys = new DistinctSortKeys();
+		}
+		target.keys->Add(*source.keys);
+	}
+};
+
+unique_ptr<FunctionData> HistogramDistinctBind(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	function.GetArguments()[0] = BindHistogramArguments("__sv_histogram_distinct", ArgumentTypes(input.GetArguments()));
+	return nullptr;
+}
+
+void HistogramDistinctUpdate(Vector inputs[], AggregateInputData &, idx_t input_count, Vector &state_vector,
+                             idx_t count) {
+	D_ASSERT(input_count == 1);
+	HistogramInput input(inputs[0]);
+	auto states = state_vector.Values<HistogramDistinctState *>();
+	for (idx_t row = 0; row < count; row++) {
+		if (!input.IsValid(row)) {
+			continue;
+		}
+		auto &state = *states[row].GetValue();
+		if (!state.keys) {
+			state.keys = new DistinctSortKeys();
+		}
+		input.AddKeysTo(row, *state.keys);
+	}
+}
+
+void HistogramDistinctFinalize(Vector &state_vector, AggregateFinalizeInputData &, Vector &result, idx_t count,
+                               idx_t offset) {
+	auto states = state_vector.Values<HistogramDistinctState *>();
+	auto data = FlatVector::GetDataMutable<int64_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto keys = states[i].GetValue()->keys;
+		if (!keys) {
+			validity.SetInvalid(offset + i);
+			continue;
+		}
+		data[offset + i] = UnsafeNumericCast<int64_t>(keys->Count());
+	}
+}
+
+AggregateFunction HistogramDistinctFunction() {
+	AggregateFunction function(
+	    "__sv_histogram_distinct", {}, LogicalType::BIGINT, AggregateFunction::StateSize<HistogramDistinctState>,
+	    AggregateFunction::StateInitialize<HistogramDistinctState, HistogramDistinctOperation>, HistogramDistinctUpdate,
+	    AggregateFunction::StateCombine<HistogramDistinctState, HistogramDistinctOperation>, HistogramDistinctFinalize,
+	    nullptr, HistogramDistinctBind,
+	    AggregateFunction::StateDestroy<HistogramDistinctState, HistogramDistinctOperation>);
+	function.GetSignature().AddParameter("histogram", LogicalType::ANY);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	return function;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // __sv_histogram_add
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -269,6 +392,7 @@ ScalarFunction HistogramAddFunction() {
 
 void RegisterSemanticHistogramFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(HistogramMergeFunction());
+	loader.RegisterFunction(HistogramDistinctFunction());
 	loader.RegisterFunction(HistogramAddFunction());
 }
 

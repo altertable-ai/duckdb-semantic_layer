@@ -67,7 +67,7 @@ true	NULL	true	NULL
 
 # the visits per identity are rolled up from the stored histograms, not read from the events
 query I
-SELECT sql ILIKE '%product_analytics__identity_events%' AND sql ILIKE '%__sv_histogram_merge%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
+SELECT sql ILIKE '%product_analytics__identity_events%' AND sql ILIKE '%__sv_histogram_distinct%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
 ----
 true
 

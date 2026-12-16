@@ -3,9 +3,10 @@
 //
 // semantic_histogram_functions.hpp
 //
-// Internal functions merging MAP(K, UBIGINT) histograms (the output of `histogram`) key by key: the aggregate
-// __sv_histogram_merge and the scalar __sv_histogram_add. Materializations store histogram(x) / count(DISTINCT x)
-// states and maintain and roll them up with these.
+// Internal functions merging MAP(K, UBIGINT) histograms (the output of `histogram`) key by key: the aggregates
+// __sv_histogram_merge and __sv_histogram_distinct (the number of keys of the merge) and the scalar
+// __sv_histogram_add. Materializations store histogram(x) / count(DISTINCT x) states and maintain and roll them up
+// with these.
 //
 //===----------------------------------------------------------------------===//
 

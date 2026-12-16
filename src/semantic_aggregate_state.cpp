@@ -232,7 +232,7 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 	case SemanticAggregateKind::COUNT_DISTINCT: {
 		// no keys (or no states) is 0 distinct values
 		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE);
-		coalesce->GetChildrenMutable().push_back(Call("cardinality", Call("__sv_histogram_merge", column("_map"))));
+		coalesce->GetChildrenMutable().push_back(Call("__sv_histogram_distinct", column("_map")));
 		coalesce->GetChildrenMutable().push_back(ConstantExpression::FromValue(Value::BIGINT(0)));
 		result = std::move(coalesce);
 		break;
