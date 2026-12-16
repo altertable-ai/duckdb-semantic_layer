@@ -369,6 +369,180 @@ bool ParseBucketUnit(const string &name, SemanticBucketUnit &unit) {
 	return false;
 }
 
+//! The range the conjuncts put on the column of one of `buckets` (the finest bucket of it), or null: see
+//! SemanticStoredTimes::Range
+unique_ptr<SemanticTimeRange> FindTimeRange(const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts,
+                                            const vector<const SemanticTimeBucket *> &buckets) {
+	// the finest bucket of a column first: its partial buckets at the edges have the fewest rows
+	auto ordered = buckets;
+	std::stable_sort(ordered.begin(), ordered.end(),
+	                 [](const SemanticTimeBucket *a, const SemanticTimeBucket *b) { return a->unit < b->unit; });
+	vector<const ParsedExpression *> tried;
+	for (auto *bucket : ordered) {
+		if (std::any_of(tried.begin(), tried.end(),
+		                [&](const ParsedExpression *ts) { return ts->Equals(*bucket->ts); })) {
+			continue;
+		}
+		tried.push_back(bucket->ts.get());
+		auto range = make_uniq<SemanticTimeRange>();
+		range->bucket = bucket;
+		bool valid = true;
+		for (idx_t c = 0; c < expanded_conjuncts.size() && valid; c++) {
+			auto bounds = ConjunctBounds(*expanded_conjuncts[c], *bucket->ts);
+			if (bounds.empty()) {
+				continue;
+			}
+			range->conjuncts.insert(c);
+			for (auto &bound : bounds) {
+				auto &slot = IsLowerBound(bound->comparison) ? range->lower : range->upper;
+				valid = valid && !slot;
+				slot = std::move(bound);
+			}
+		}
+		if (valid && !range->conjuncts.empty()) {
+			return range;
+		}
+	}
+	return nullptr;
+}
+
+//! C1, the start of the first whole bucket of the range (-infinity without a lower bound):
+//!   CASE WHEN P_lo(start(A)) THEN start(A) ELSE next(A) END
+unique_ptr<ParsedExpression> WholeBucketsStart(const SemanticTimeRange &range) {
+	if (!range.lower) {
+		return Infinity(true);
+	}
+	auto &bucket = *range.bucket;
+	auto &lower = *range.lower;
+	auto start = [&]() {
+		return BucketStart(bucket, BucketOf(bucket, Instant(lower)));
+	};
+	return Case(Satisfies(lower, start()), start(), BucketEnd(bucket, BucketOf(bucket, Instant(lower))));
+}
+
+//! C2, the end of the last whole bucket of the range (infinity without an upper bound):
+//!   CASE WHEN P_hi(next(B) - INTERVAL 1 microsecond) THEN next(B) ELSE start(B) END
+unique_ptr<ParsedExpression> WholeBucketsEnd(const SemanticTimeRange &range) {
+	if (!range.upper) {
+		return Infinity(false);
+	}
+	auto &bucket = *range.bucket;
+	auto &upper = *range.upper;
+	auto next = [&]() {
+		return BucketEnd(bucket, BucketOf(bucket, Instant(upper)));
+	};
+	auto last_instant = BinaryOperator("-", next(), UnitInterval("microsecond"));
+	return Case(Satisfies(upper, std::move(last_instant)), next(),
+	            BucketStart(bucket, BucketOf(bucket, Instant(upper))));
+}
+
+//! Whether a bound of the range calls a volatile function
+bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range) {
+	for (auto *bound : {range.lower.get(), range.upper.get()}) {
+		if (bound && IsVolatile(context, *bound->value)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether the buckets of `unit_seconds` of UTC instants have one UTC offset of `zone` (empty: the session's) each, a
+//! whole number of the unit: the offsets at daily steps over [from - 1 day, to + 1 day] (`from` and `to` rounded out to
+//! whole UTC days, up to 2200; false from before 1900, or when one is not known) are whole numbers of the unit, and on
+//! a day the offset changes, it is the same at both ends of each bucket. Checked once per (zone, from, to, unit).
+bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
+                          int64_t unit_seconds) {
+	auto target = zone;
+	if (target.empty()) {
+		// without ICU, every value is computed in UTC
+		target = GetSessionTimeSetting(context).time_zone;
+		if (target.empty()) {
+			return true;
+		}
+	}
+	if (!Value::IsFinite(from) || !Value::IsFinite(to)) {
+		return false;
+	}
+	// whole UTC days (a superset: ranges relative to now() share their check). Zones kept local mean times before
+	// 1900, and repeat their last rule after their last change: up to 2200 covers it.
+	auto first_day = Timestamp::FromDatetime(Timestamp::GetDate(from), dtime_t(0));
+	auto last_day = Timestamp::FromDatetime(Timestamp::GetDate(to), dtime_t(0));
+	if (last_day < to) {
+		last_day.value += Interval::MICROS_PER_DAY;
+	}
+	if (first_day < StartOfYear(1900)) {
+		return false;
+	}
+	from = MinValue(first_day, StartOfYear(2200));
+	to = MinValue(last_day, StartOfYear(2200));
+	auto key = std::make_tuple(target, from.value, to.value, unit_seconds);
+	auto &cache = GetWholeOffsetsCache();
+	{
+		lock_guard<mutex> guard(cache.lock);
+		auto entry = cache.checks.find(key);
+		if (entry != cache.checks.end()) {
+			return entry->second;
+		}
+	}
+	// not under the lock: the check runs a query
+	auto result = CheckWholeOffsets(context, target, from, to, unit_seconds);
+	lock_guard<mutex> guard(cache.lock);
+	if (cache.checks.size() >= WholeOffsetsCache::MAX_ENTRIES) {
+		cache.checks.clear();
+	}
+	cache.checks[key] = result;
+	return result;
+}
+
+//! The instants the bounds of `range` (null: no range) allow: a missing bound, or one that is NULL, infinite or cannot
+//! be evaluated when planning (a parameter), is not known
+SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range) {
+	SemanticInstantRange result;
+	if (!range) {
+		return result;
+	}
+	try {
+		if (range->lower) {
+			result.from = EvaluateInstant(context, *range->lower->value, result.from);
+		}
+		if (range->upper) {
+			result.to = EvaluateInstant(context, *range->upper->value, result.to);
+		}
+	} catch (std::bad_alloc &) {
+		throw;
+	} catch (std::exception &ex) {
+		if (EndsQuery(ErrorData(ex))) {
+			throw;
+		}
+		// a bound that cannot be evaluated when planning (a parameter): not known
+		return SemanticInstantRange();
+	}
+	return result;
+}
+
+//! `expanded` as a coarser bucket of `bucket` (SemanticStoredTimes::Coarsen), over the instants `instants` (evaluated
+//! only for a coarser bucket of its column), or null
+unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedExpression &expanded,
+                                           const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> bucket_value,
+                                           const std::function<SemanticInstantRange()> &instants) {
+	D_ASSERT(bucket.Coarsens());
+	// in the gregorian calendar only: another one would read the start of a bucket, timezone('UTC', h), as a date of
+	// its own
+	auto calendar = GetSessionTimeSetting(context).calendar;
+	if (!(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
+		return nullptr;
+	}
+	string zone;
+	if (!IsCoarseBucket(expanded, *bucket.ts, zone)) {
+		return nullptr;
+	}
+	auto read = instants();
+	if (!SemanticWholeOffsets(context, zone, read.from, read.to, bucket.UnitSeconds())) {
+		return nullptr;
+	}
+	return Substitute(expanded, *bucket.ts, *BucketStart(bucket, std::move(bucket_value)));
+}
+
 } // namespace
 
 bool SemanticTimeBucket::IsUtc() const {
@@ -425,67 +599,6 @@ unique_ptr<SemanticTimeBucket> RecognizeTimeBucket(const SemanticModel &model, c
 	return result;
 }
 
-unique_ptr<SemanticTimeRange> FindTimeRange(const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts,
-                                            const vector<const SemanticTimeBucket *> &buckets) {
-	// the finest bucket of a column first: its partial buckets at the edges have the fewest rows
-	auto ordered = buckets;
-	std::stable_sort(ordered.begin(), ordered.end(),
-	                 [](const SemanticTimeBucket *a, const SemanticTimeBucket *b) { return a->unit < b->unit; });
-	vector<const ParsedExpression *> tried;
-	for (auto *bucket : ordered) {
-		if (std::any_of(tried.begin(), tried.end(),
-		                [&](const ParsedExpression *ts) { return ts->Equals(*bucket->ts); })) {
-			continue;
-		}
-		tried.push_back(bucket->ts.get());
-		auto range = make_uniq<SemanticTimeRange>();
-		range->bucket = bucket;
-		bool valid = true;
-		for (idx_t c = 0; c < expanded_conjuncts.size() && valid; c++) {
-			auto bounds = ConjunctBounds(*expanded_conjuncts[c], *bucket->ts);
-			if (bounds.empty()) {
-				continue;
-			}
-			range->conjuncts.insert(c);
-			for (auto &bound : bounds) {
-				auto &slot = IsLowerBound(bound->comparison) ? range->lower : range->upper;
-				valid = valid && !slot;
-				slot = std::move(bound);
-			}
-		}
-		if (valid && !range->conjuncts.empty()) {
-			return range;
-		}
-	}
-	return nullptr;
-}
-
-unique_ptr<ParsedExpression> WholeBucketsStart(const SemanticTimeRange &range) {
-	if (!range.lower) {
-		return Infinity(true);
-	}
-	auto &bucket = *range.bucket;
-	auto &lower = *range.lower;
-	auto start = [&]() {
-		return BucketStart(bucket, BucketOf(bucket, Instant(lower)));
-	};
-	return Case(Satisfies(lower, start()), start(), BucketEnd(bucket, BucketOf(bucket, Instant(lower))));
-}
-
-unique_ptr<ParsedExpression> WholeBucketsEnd(const SemanticTimeRange &range) {
-	if (!range.upper) {
-		return Infinity(false);
-	}
-	auto &bucket = *range.bucket;
-	auto &upper = *range.upper;
-	auto next = [&]() {
-		return BucketEnd(bucket, BucketOf(bucket, Instant(upper)));
-	};
-	auto last_instant = BinaryOperator("-", next(), UnitInterval("microsecond"));
-	return Case(Satisfies(upper, std::move(last_instant)), next(),
-	            BucketStart(bucket, BucketOf(bucket, Instant(upper))));
-}
-
 unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value) {
 	auto &bucket = *range.bucket;
@@ -518,111 +631,6 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 	return AndAll(std::move(conditions));
 }
 
-bool HasVolatileBound(ClientContext &context, const SemanticTimeRange &range) {
-	for (auto *bound : {range.lower.get(), range.upper.get()}) {
-		if (bound && IsVolatile(context, *bound->value)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
-                          int64_t unit_seconds) {
-	auto target = zone;
-	if (target.empty()) {
-		// without ICU, every value is computed in UTC
-		target = GetSessionTimeSetting(context).time_zone;
-		if (target.empty()) {
-			return true;
-		}
-	}
-	if (!Value::IsFinite(from) || !Value::IsFinite(to)) {
-		return false;
-	}
-	// whole UTC days (a superset: ranges relative to now() share their check). Zones kept local mean times before
-	// 1900, and repeat their last rule after their last change: up to 2200 covers it.
-	auto first_day = Timestamp::FromDatetime(Timestamp::GetDate(from), dtime_t(0));
-	auto last_day = Timestamp::FromDatetime(Timestamp::GetDate(to), dtime_t(0));
-	if (last_day < to) {
-		last_day.value += Interval::MICROS_PER_DAY;
-	}
-	if (first_day < StartOfYear(1900)) {
-		return false;
-	}
-	from = MinValue(first_day, StartOfYear(2200));
-	to = MinValue(last_day, StartOfYear(2200));
-	auto key = std::make_tuple(target, from.value, to.value, unit_seconds);
-	auto &cache = GetWholeOffsetsCache();
-	{
-		lock_guard<mutex> guard(cache.lock);
-		auto entry = cache.checks.find(key);
-		if (entry != cache.checks.end()) {
-			return entry->second;
-		}
-	}
-	// not under the lock: the check runs a query
-	auto result = CheckWholeOffsets(context, target, from, to, unit_seconds);
-	lock_guard<mutex> guard(cache.lock);
-	if (cache.checks.size() >= WholeOffsetsCache::MAX_ENTRIES) {
-		cache.checks.clear();
-	}
-	cache.checks[key] = result;
-	return result;
-}
-
-SemanticInstantRange SemanticInstantRange::Or(const SemanticInstantRange &other) const {
-	SemanticInstantRange result;
-	result.from = Value::IsFinite(from) ? from : other.from;
-	result.to = Value::IsFinite(to) ? to : other.to;
-	return result;
-}
-
-SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range) {
-	SemanticInstantRange result;
-	if (!range) {
-		return result;
-	}
-	try {
-		if (range->lower) {
-			result.from = EvaluateInstant(context, *range->lower->value, result.from);
-		}
-		if (range->upper) {
-			result.to = EvaluateInstant(context, *range->upper->value, result.to);
-		}
-	} catch (std::bad_alloc &) {
-		throw;
-	} catch (std::exception &ex) {
-		if (EndsQuery(ErrorData(ex))) {
-			throw;
-		}
-		// a bound that cannot be evaluated when planning (a parameter): not known
-		return SemanticInstantRange();
-	}
-	return result;
-}
-
-unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedExpression &expanded,
-                                           const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> bucket_value,
-                                           const std::function<SemanticInstantRange()> &instants) {
-	D_ASSERT(bucket.Coarsens());
-	// in the gregorian calendar only: another one would read the start of a bucket, timezone('UTC', h), as a date of
-	// its own
-	auto calendar = GetSessionTimeSetting(context).calendar;
-	if (!(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
-		return nullptr;
-	}
-	string zone;
-	if (!IsCoarseBucket(expanded, *bucket.ts, zone)) {
-		return nullptr;
-	}
-	auto read = instants();
-	if (!SemanticWholeOffsets(context, zone, read.from, read.to, bucket.UnitSeconds())) {
-		return nullptr;
-	}
-	return Substitute(expanded, *bucket.ts, *BucketStart(bucket, std::move(bucket_value)));
-}
-
 unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_ptr<ParsedExpression> ts,
                                         bool start_edge) {
 	vector<unique_ptr<ParsedExpression>> conditions;
@@ -645,6 +653,71 @@ unique_ptr<ParsedExpression> EdgeFilter(const SemanticTimeRange &range, unique_p
 	conditions.push_back(Compare(ExpressionType::COMPARE_GREATERTHAN, ts->Copy(), Infinity(true)));
 	conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHAN, std::move(ts), Infinity(false)));
 	return AndAll(std::move(conditions));
+}
+
+SemanticStoredTimes::SemanticStoredTimes(ClientContext &context, const vector<SemanticTimeBucket> &buckets, idx_t home,
+                                         const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts,
+                                         InstantsFunction stored_instants)
+    : context(context), buckets(buckets), home(home), conjuncts(expanded_conjuncts),
+      stored_instants(std::move(stored_instants)) {
+}
+
+unique_ptr<SemanticTimeRange>
+SemanticStoredTimes::FindRange(const vector<const SemanticTimeBucket *> &candidates) const {
+	if (candidates.empty() || conjuncts.empty()) {
+		return nullptr;
+	}
+	auto result = FindTimeRange(conjuncts, candidates);
+	if (result && HasVolatileBound(context, *result)) {
+		return nullptr;
+	}
+	return result;
+}
+
+optional_ptr<const SemanticTimeRange> SemanticStoredTimes::Range() {
+	if (!range_found) {
+		range_found = true;
+		vector<const SemanticTimeBucket *> candidates;
+		for (auto &bucket : buckets) {
+			if (bucket.IsUtc() && SemanticMarkers::Classify(*bucket.ts).index == home) {
+				candidates.push_back(&bucket);
+			}
+		}
+		range = FindRange(candidates);
+	}
+	return range.get();
+}
+
+SemanticInstantRange SemanticStoredTimes::Instants(const SemanticTimeBucket &bucket) {
+	auto entry = instants.find(&bucket);
+	if (entry != instants.end()) {
+		return entry->second;
+	}
+	// those the conjuncts allow, and where they do not bound them, those of the rows read
+	auto allowed = FindRange({&bucket});
+	auto result = EvaluateTimeRange(context, allowed.get());
+	if (!Value::IsFinite(result.from) || !Value::IsFinite(result.to)) {
+		auto stored = stored_instants(bucket);
+		result.from = Value::IsFinite(result.from) ? result.from : stored.from;
+		result.to = Value::IsFinite(result.to) ? result.to : stored.to;
+	}
+	instants[&bucket] = result;
+	return result;
+}
+
+unique_ptr<ParsedExpression> SemanticStoredTimes::Coarsen(const ParsedExpression &expanded,
+                                                          const DimensionFunction &dimension) {
+	for (auto &bucket : buckets) {
+		if (!bucket.Coarsens()) {
+			continue;
+		}
+		auto result =
+		    CoarsenBucket(context, expanded, bucket, dimension(bucket.dimension), [&]() { return Instants(bucket); });
+		if (result) {
+			return result;
+		}
+	}
+	return nullptr;
 }
 
 } // namespace duckdb

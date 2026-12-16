@@ -254,6 +254,10 @@ private:
 	//! (SemanticMaterializationTail); not known (infinite) when they are not
 	SemanticInstantRange StoredInstants(const SemanticMaterialization &materialization, idx_t block,
 	                                    const SemanticTimeBucket &bucket);
+	//! The time buckets of block `block` as a query with the conjuncts `expanded_conjuncts` (which must outlive them)
+	//! reads them
+	unique_ptr<SemanticStoredTimes> StoredTimes(const SemanticMaterialization &materialization, idx_t block,
+	                                            const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts);
 	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail).
 	//! With `range`, those of its whole buckets, and the states of the rows of its partial buckets from the sources.
 	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias,
