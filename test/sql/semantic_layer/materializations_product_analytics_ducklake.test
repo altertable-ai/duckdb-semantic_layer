@@ -1,5 +1,5 @@
 # name: test/sql/semantic_layer/materializations_product_analytics_ducklake.test
-# description: the product analytics scenario end to end over DuckLake: People list, sparklines, people over time and 30-day activity histograms served from one zone-independent materialization of UTC hours, in UTC and Europe/Paris, through an identity merge, new events, a deletion and an incremental refresh
+# description: the product analytics scenario end to end over DuckLake: People list, sparklines, people over time and activity per day served from one zone-independent materialization of UTC hours, in UTC and Europe/Paris, through an identity merge, new events, a deletion and an incremental refresh
 # group: [semantic_layer]
 
 require semantic_layer
@@ -73,13 +73,12 @@ CREATE SEMANTIC VIEW product_analytics
     events.visits      AS count(DISTINCT events.session_id),
     events.first_event_at AS min(events."timestamp"),
     events.last_event_at  AS max(events."timestamp"),
-    events.people      AS count(DISTINCT identities.uuid),
-    events.day_histogram AS histogram(events.utc_day));
+    events.people      AS count(DISTINCT identities.uuid));
 
 statement ok
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN pa
   AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at, events.day_histogram;
+     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
 
 # a zone-independent, incremental materialization: no time zone recorded, no reason to refuse
 query IIII
@@ -125,7 +124,7 @@ SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE
 true
 
 query I
-SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 29 DAY)');
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 89 DAY)');
 ----
 true
 
@@ -191,12 +190,13 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3}
-i2	{2026-01-06=1, 2026-01-20=1}
+i1	2026-01-05	3
+i2	2026-01-06	1
+i2	2026-01-20	1
 
 endloop
 
@@ -297,12 +297,13 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3}
-i2	{2026-01-06=1, 2026-01-20=1}
+i1	2026-01-05	3
+i2	2026-01-06	1
+i2	2026-01-20	1
 
 endloop
 
@@ -353,7 +354,7 @@ SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE
 true
 
 query I
-SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 29 DAY)');
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 89 DAY)');
 ----
 true
 
@@ -415,11 +416,13 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 ----
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3, 2026-01-06=1, 2026-01-20=1}
+i1	2026-01-05	3
+i1	2026-01-06	1
+i1	2026-01-20	1
 
 endloop
 
@@ -515,11 +518,13 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 ----
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3, 2026-01-06=1, 2026-01-20=1}
+i1	2026-01-05	3
+i1	2026-01-06	1
+i1	2026-01-20	1
 
 endloop
 
@@ -575,7 +580,7 @@ SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%d
 true
 
 query I
-SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 29 DAY)');
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 89 DAY)');
 ----
 true
 
@@ -646,12 +651,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	3
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 
@@ -758,12 +766,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=3, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	3
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 
@@ -819,7 +830,7 @@ SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE
 true
 
 query I
-SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 29 DAY)');
+SELECT sql NOT ILIKE '%product_analytics__identity_events_hourly%' AND sql ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 89 DAY)');
 ----
 true
 
@@ -890,12 +901,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=2, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	2
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 
@@ -1002,12 +1016,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=2, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	2
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 
@@ -1065,7 +1082,7 @@ SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE
 true
 
 query I
-SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 29 DAY)');
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= date_trunc(''day'', timezone(''UTC'', now())) - INTERVAL 89 DAY)');
 ----
 true
 
@@ -1136,12 +1153,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=2, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	2
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 
@@ -1248,12 +1268,15 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 false	1
 true	1
 
-# events per person per UTC day in the last 30 days, as of 2026-01-20: one map per person
-query TT
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS events.day_histogram WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
+# activity: events per person per UTC day in the last 30 days, as of 2026-01-20
+query TTT
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count WHERE events.utc_hour >= TIMESTAMP '2026-01-20' - INTERVAL 29 DAY AND events.utc_hour < TIMESTAMP '2026-01-21') ORDER BY ALL;
 ----
-i1	{2026-01-05=2, 2026-01-06=1, 2026-01-10=1, 2026-01-20=2}
-i3	{2026-01-10=1}
+i1	2026-01-05	2
+i1	2026-01-06	1
+i1	2026-01-10	1
+i1	2026-01-20	2
+i3	2026-01-10	1
 
 endloop
 

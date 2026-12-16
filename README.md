@@ -721,7 +721,10 @@ its ordering key (among the rows where neither is NULL; ties pick any of them, a
 rows of the group. `histogram(x)` and `count(DISTINCT x)` (one argument) store a histogram, the map of each distinct
 non-NULL value of `x` to its number of rows; the roll-up merges the maps (`count(DISTINCT x)` is the number of keys).
 Such a state grows with the number of distinct values per group: it suits per-identity grains (a few sessions per
-person), not coarse ones (the sessions per country per day). Other aggregates (`median`, ...) are stored as they are.
+person), not coarse ones (the sessions per country per day). Reading it merges the maps of each group of the query in
+memory that DuckDB's `memory_limit` does not count and that does not spill (around 100 bytes per distinct value of each
+group, more for long strings): when the values can be computed from the stored dimensions (the days of stored hours), a count grouped by them
+answers the same question with a plain sum. Other aggregates (`median`, ...) are stored as they are.
 Physical table names include a persisted allocation ID, so identically named views in different schemas or
 databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
@@ -883,12 +886,11 @@ CREATE SEMANTIC VIEW product_analytics
     events.visits      AS count(DISTINCT events.session_id),
     events.first_event_at AS min(events."timestamp"),
     events.last_event_at  AS max(events."timestamp"),
-    events.people      AS count(DISTINCT identities.uuid),
-    events.day_histogram AS histogram(events.utc_day));
+    events.people      AS count(DISTINCT identities.uuid));
 
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN lake.pa
   AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at, events.day_histogram;
+     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
 ```
 
 The materialization depends on no time zone (its `time_zone` is NULL, so every session reads it), is refreshed
@@ -901,19 +903,21 @@ offsets:
 - **sparklines**: the same (`identities.uuid` with `events.event_count`, `events.visits`) grouped by `date_trunc('day', events."timestamp")` in a range, in the session's zone;
 - **people over time**: `DIMENSIONS metric_time.day METRICS events.people` (or per `identities.is_identified`),
   counting the identities over the stored groups;
-- **activity histograms**: the events per UTC day of each person, as one map, over the last 30 days:
+- **activity**: the events per UTC day of each person over the last 90 days, one row per person and active day:
 
   ```sql
   SELECT * FROM SEMANTIC_VIEW(product_analytics
-    DIMENSIONS identities.uuid METRICS events.day_histogram    -- {2026-03-02=4, 2026-03-05=1, ...}
-    WHERE events.utc_hour >= date_trunc('day', timezone('UTC', now())) - INTERVAL 29 DAY);
+    DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count
+    WHERE events.utc_hour >= date_trunc('day', timezone('UTC', now())) - INTERVAL 89 DAY);
   ```
 
-  The filter on the stored hour reads no event table; `now()` is evaluated once per query, so the window moves
-  without a refresh. An hour lies within one UTC day, so each stored row holds a one-key map, and a person's merged
-  map has one key per active day of the range: days without events are absent, not zero. Filtering
-  `events."timestamp" >= now() - INTERVAL 30 DAY` instead also aggregates the sources of its partial first hour.
-  The days are UTC days: days of the session's zone would make the stored values depend on it (see Time zones).
+  `events.utc_day` is computed from the stored hour, and the filter on the stored hour reads no event table;
+  `now()` is evaluated once per query, so the window moves without a refresh. Days without events have no row
+  (`map(list(utc_day), list(event_count))` grouped by `uuid` makes one map per person). Filtering
+  `events."timestamp" >= now() - INTERVAL 90 DAY` instead also aggregates the sources of its partial first hour. The
+  days are UTC days: days of the session's zone would make the stored values depend on it (see Time zones). A
+  `histogram(events.utc_day)` metric would return the same counts as one map per person, but its merge holds every
+  person's map in memory at once (below).
 
 The first and last event times and the visits of a person are aggregating dimensions rolled up from the stored
 `MIN` / `MAX` states and histograms: no event table is read for the all-time list, nor for a range other than its
