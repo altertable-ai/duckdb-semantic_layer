@@ -502,6 +502,8 @@ struct StoredRead {
 	//! The range filter of the query read at a stored time bucket (the whole buckets from the stored rows, the partial
 	//! ones from the sources), or null
 	optional_ptr<const SemanticTimeRange> range;
+	//! Whether it derives an aggregate the block does not store (DerivedDistinctCount)
+	bool derives = false;
 };
 
 //! Reads the conjuncts as a range filter on a column of the home table of `stored` at a stored UTC bucket of it, the
@@ -732,27 +734,36 @@ SemanticMaterializationMatcher::FirstRead(idx_t home, const vector<idx_t> &using
 	if (!enabled) {
 		return nullptr;
 	}
-	// the reads of stored aggregates first, then those deriving some: a materialization storing every aggregate is
-	// preferred to one deriving some of them
-	for (bool derive : {false, true}) {
-		for (auto &materialization : candidates) {
-			for (idx_t b = 0; b < materialization->blocks.size(); b++) {
-				auto &stored = materialization->blocks[b];
-				if (stored.home != home || stored.using_relationships != using_relationships) {
-					continue;
-				}
-				StoredRead found = match(derive, *materialization, b, StoredDimensions(model, *materialization, block));
-				if (!found.read || !Status(*materialization).usable) {
-					continue;
-				}
-				found.read->table =
-				    found.scope->BuildFrom(StoredRows(*materialization, b, found.scope->Alias(), found.range));
-				used = true;
-				return std::move(found.read);
+	auto build = [&](const SemanticMaterialization &materialization, idx_t b, StoredRead &found) {
+		found.read->table = found.scope->BuildFrom(StoredRows(materialization, b, found.scope->Alias(), found.range));
+		used = true;
+		return std::move(found.read);
+	};
+	// a read of stored aggregates is preferred to the first one deriving some
+	StoredRead fallback;
+	optional_ptr<const SemanticMaterialization> fallback_materialization;
+	idx_t fallback_block = 0;
+	for (auto &materialization : candidates) {
+		for (idx_t b = 0; b < materialization->blocks.size(); b++) {
+			auto &stored = materialization->blocks[b];
+			if (stored.home != home || stored.using_relationships != using_relationships) {
+				continue;
+			}
+			StoredRead found = match(*materialization, b, StoredDimensions(model, *materialization, block));
+			if (!found.read || !Status(*materialization).usable) {
+				continue;
+			}
+			if (!found.derives) {
+				return build(*materialization, b, found);
+			}
+			if (!fallback.read) {
+				fallback = std::move(found);
+				fallback_materialization = materialization.get();
+				fallback_block = b;
 			}
 		}
 	}
-	return nullptr;
+	return fallback.read ? build(*fallback_materialization, fallback_block, fallback) : nullptr;
 }
 
 unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const SemanticBlockRequest &request,
@@ -765,7 +776,7 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 	QueryConjuncts where(model, request.where, block);
 	// every aggregate of the block (stored, or deriving: a distinct count of stored dimensions), and the query's
 	// dimensions and filter computed from the stored rows
-	auto match = [&](bool derive, const SemanticMaterialization &materialization, idx_t b,
+	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
 	                 SemanticStoredDimensions stored) -> StoredRead {
 		auto &stored_block = materialization.blocks[b];
 		vector<const SemanticMaterializedAtom *> found;
@@ -775,11 +786,8 @@ unique_ptr<SemanticMaterializedRead> SemanticMaterializationMatcher::Find(const 
 				    return stored_atom.Equals(other);
 			    }));
 		}
-		bool derives = std::find(found.begin(), found.end(), nullptr) != found.end();
-		if (derives != derive) {
-			return {};
-		}
 		StoredRead result;
+		result.derives = std::find(found.begin(), found.end(), nullptr) != found.end();
 		result.times = StoredTimes(materialization, b, where.expanded);
 		result.scope =
 		    make_uniq<StoredBlockScope>(model, stored, *result.times, block, MATERIALIZATION_ALIAS, compiler, aliases);
@@ -824,14 +832,10 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 	// correlated with the query's rows: its WHERE bounds none of the instants read
 	const vector<unique_ptr<ParsedExpression>> no_conjuncts;
 	// the aggregate stored, or deriving: a distinct count of stored dimensions
-	auto match = [&](bool derive, const SemanticMaterialization &materialization, idx_t b,
+	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
 	                 SemanticStoredDimensions stored) -> StoredRead {
 		auto &stored_block = materialization.blocks[b];
 		auto stored_atom = StoredAtom(stored_block, atom, StoresChildAggregate);
-		bool derives = !stored_atom;
-		if (derives != derive) {
-			return {};
-		}
 		vector<const SemanticMaterializedAtom *> stored_atoms;
 		if (stored_atom) {
 			stored_atoms.push_back(stored_atom);
@@ -855,6 +859,7 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 			    result.scope->Aggregates(stored_atoms)) {
 				result.read->aggregates.push_back(std::move(value));
 				result.times = std::move(times);
+				result.derives = !stored_atom;
 				return result;
 			}
 		}

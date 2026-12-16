@@ -242,10 +242,9 @@ public:
 private:
 	//! The materialization's status, checked once per query
 	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
-	//! The first read `match` (whether it may derive aggregates, materialization, block index, its stored dimensions as
-	//! `block` reads them) finds in a stored block of `home` and `using_relationships` whose rows are fresh: the reads
-	//! of stored aggregates first (`match` with derive false), then those deriving some (`match` with derive true,
-	//! which only takes reads deriving an aggregate)
+	//! The first read `match` (materialization, block index, its stored dimensions as `block` reads them) finds in a
+	//! stored block of `home` and `using_relationships` whose rows are fresh, of stored aggregates only; else the
+	//! first deriving some
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);
