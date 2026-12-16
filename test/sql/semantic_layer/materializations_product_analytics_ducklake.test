@@ -1,5 +1,5 @@
 # name: test/sql/semantic_layer/materializations_product_analytics_ducklake.test
-# description: the product analytics scenario end to end over DuckLake: People list, sparklines, people over time and activity per day served from one zone-independent materialization of UTC hours, in UTC and Europe/Paris, through an identity merge, new events, a deletion and an incremental refresh
+# description: the product analytics scenario end to end over DuckLake: active people, their events per day, people over time and activity per day served from one zone-independent materialization of UTC hours, in UTC and Europe/Paris, through an identity merge, new events, a deletion and an incremental refresh
 # group: [semantic_layer]
 
 require semantic_layer
@@ -86,7 +86,7 @@ SELECT usable, not_usable_reason, incremental, time_zone FROM (SHOW SEMANTIC MAT
 ----
 true	NULL	true	NULL
 
-# the stored hours serve the People list, sparklines and people over time
+# the stored hours serve the active people, their events per day and people over time
 # the plan, in UTC
 query I
 SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');

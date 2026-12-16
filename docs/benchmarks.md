@@ -277,46 +277,54 @@ python3 scripts/bench_materializations.py --dir /tmp/semantic_layer_materializat
 
 The script saves the generated SQL and raw CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.
 
-## Product analytics reads
+## Product analytics queries
 
-The recommended product analytics materialization (README, "Materializations"): `identity_events_hourly` stores the
-event count, the exact visits (a histogram of session ids) and the first and last event time per
-`(distinct_id, identity_uuid, UTC hour)`. Data (`benchmark/semantic_layer/product_analytics.sql`, in a local DuckLake):
-10,000,000 events over 90 days, 100,000 identities, 200,000 distinct ids (every 20th merged into another identity),
-1,000,000 sessions of about 10 events each within 30 minutes. The materialization holds 1,406,697 rows and took 1.2 s
-to build. The semantic view is the one of the README, with the identity resolved by a private fact, and
-`identities.first_event_at` / `last_event_at` / `visits` aggregating dimensions.
+`scripts/bench_product_analytics.py` runs the queries of `benchmark/product_analytics/queries.sql` three ways: the
+handwritten SQL, over the events with their identity resolved through the identity merges, and the semantic query,
+reading the sources (`semantic_view_materializations = false`) or the `identity_events_hourly` materialization. The
+three returned the same rows for every query, and `EXPLAIN` confirmed that only the last read the materialization.
 
-DuckDB v2.0.1 (the pinned submodule) + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-15, with the
-whole-bucket range bounds pushed into the scan of the stored rows. Timings are medians of 5 runs per path (CLI
-`.timer`), alternating `SET semantic_view_materializations = false` and `true` and including parsing, binding and
-freshness checks; both paths returned the same rows, and `semantic_view_sql()` confirmed that only the second read the
-materialization.
+- q1_active_people: the identified people active in the last 30 days, sorted by last seen, a page of 50 with their
+  events, visits, last country and city, the identified and anonymous counts, and the page's events per day;
+- q2_people_over_time: active, new and returning people of the 30 days and of the 30 days before, and per day;
+- q3_people_over_time_paris: q2 with the days of Europe/Paris;
+- q4_person_activity: one person's events and visits per day over 26 weeks.
 
-| Query | Rows | From sources (ms) | From materialization (ms) | Speedup |
-|---|---:|---:|---:|---:|
-| People list, 30 days: `identities.uuid, first_event_at, last_event_at, visits` + `events.event_count` | 91,787 | 739 | 200 | 3.7x |
-| Sparklines, per person and day over 30 days: `identities.uuid, date_trunc('day', ...)` + `events.event_count, events.visits` | 319,093 | 160 | 81 | 2.0x |
-| Sparkline total, 30 daily buckets: `events.event_count, events.visits` | 30 | 75 | 66 | 1.1x |
-| People per Paris day, 90 days: `metric_time.day` + `events.people` | 91 | 271 | 72 | 3.8x |
+Data (`benchmark/product_analytics/setup.sql`, in a local DuckLake): 100,000,000 events over the 90 days to
+2026-12-01, 200,000 identities with two distinct ids each (every 20th merged into another identity), 10,000,000
+sessions of about 10 events within 30 minutes, each in one country and city. The materialization stores the event
+count, the visits (a histogram of session ids), the first and last event time and the last country and city per
+`(distinct_id, identity_uuid, UTC hour)`: 13,976,010 rows, built in 23 s.
 
-The gains are moderate: DuckDB scans and aggregates the 10M local events in a fraction of a second, and the
-materialization still holds 1.4M rows (the sessions are short, so each makes one or two groups). What remains in the
-materialized reads is the merge of the stored histograms (`__sv_histogram_merge`) for the visits and distinct people,
-and the scan of the stored rows of the range. The partial-bucket edges of a range are not scanned: for bounds aligned on
-a stored bucket (here, midnight UTC) their sub-selects over the events fold to an empty result when the query is planned,
-so no event is read. Before the whole-bucket range bounds were pushed into the scan of the stored rows, the range reads
-also scanned the whole materialization; that pushdown does not reach the People list's aggregating dimensions
-(`first_event_at`, `last_event_at`, `visits`): they are all-time, and each is a sub-select over the whole
-materialization, next to the scan filtered on the range. The 30-row total gains little (1.1x) because the 30-day range
-still holds about 470,000 stored rows (1.4M x 30/90) whose `events.visits` histograms are merged, which costs about as
-much as aggregating its roughly 3.3M events. These are local measurements on one synthetic workload; a source slower to
-scan than local files, or more events per group, would favour the materialization more.
+DuckDB v2.0.1 (the pinned submodule) + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-16. Medians of
+5 warm runs per path (CLI `.timer`), alternating paths, on a shared machine (load average about 13).
+
+| Query | Rows | Handwritten (ms) | Semantic, sources (ms) | Semantic, materialization (ms) | Speedup |
+|---|---:|---:|---:|---:|---:|
+| q1_active_people | 50 | 1,633 | 1,786 | 833 | 2.0x |
+| q2_people_over_time | 33 | 1,071 | 1,555 | 505 | 2.1x |
+| q3_people_over_time_paris | 33 | 1,155 | 1,585 | 479 | 2.4x |
+| q4_person_activity | 41 | 859 | 862 | 298 | 2.9x |
+
+What limits the materialized queries:
+
+- **The stored rows.** The 30 days hold 4.66M stored rows for 33M events: 7 events per row, about 1.4 rows per
+  session, as the synthetic people have about one short session per active day. The materialized reads scale with the
+  stored rows and the handwritten SQL with the events: data with more events per person and hour favours the
+  materialization more.
+- **q1's events per day are read from the sources.** That query filters on `identities.uuid IN (SELECT uuid FROM
+  page)`, and a filter with a subquery is not served from a materialization. At 100M events it takes 0.56 s from the
+  sources and 0.15 s from the materialization with the page's 50 ids as a literal list; the people query itself takes
+  0.44 s.
+- **The visits.** A stored count(DISTINCT x) is a histogram of x per row, merged when read. It was read as
+  `cardinality(__sv_histogram_merge(...))`, which builds a `std::map` per group and writes it back into a MAP: 536 ms
+  over the 4.66M stored rows of the 30 days. `__sv_histogram_distinct` appends the keys to a vector, deduplicated when
+  it fills up and when read: 206 ms. DuckDB's `count(DISTINCT k)` over the unnested keys takes 84 ms.
 
 ```bash
 VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make
-python3 scripts/bench_product_analytics.py --dir /tmp/semantic_product_analytics --events 10000000 --runs 5
+python3 scripts/bench_product_analytics.py --dir /tmp/semantic_layer_product_analytics --events 100000000 --runs 5
 ```
 
-The script runs `product_analytics.sql` in `--dir` (`SV_PA_EVENTS` sets the number of events), then the four queries,
-and saves the generated script and CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.
+The script runs `setup.sql` in `--dir` (`--events` and `--days`, 90 by default, size the data), then the queries, and
+saves the generated script and CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.

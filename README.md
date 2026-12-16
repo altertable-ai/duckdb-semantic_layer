@@ -718,18 +718,11 @@ group of the materialization's dimensions and holds the *state* of every aggrega
 that coarser queries and incremental refreshes stay exact: `SUM` stores a sum and a count, `AVG` a sum and a count,
 `COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
 its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
-rows of the group. `histogram(x)` and `count(DISTINCT x)` (one argument) store a histogram, the map of each distinct
-non-NULL value of `x` to its number of rows; the roll-up merges the maps (`count(DISTINCT x)` is the number of keys).
-Such a state grows with the number of distinct values per group: it suits per-identity grains (a few sessions per
-person), not coarse ones (the sessions per country per day). Reading it merges the maps of each group of the query in
-memory that DuckDB's `memory_limit` does not count and that does not spill (around 100 bytes per distinct value of each
-group, more for long strings): when the values can be computed from the stored dimensions (the days of stored hours),
-a count grouped by them answers the same question with a plain sum. Other aggregates (`median`, ...) are stored as they are.
-A materialization storing a time bucket (`date_trunc('<minute | hour | day>', timezone('<zone>', ts))`, see Time
-ranges below; the first in UTC) is built clustered by it, so that a filter on it skips the files and row groups
-outside its range: a DuckLake table is `PARTITIONED BY` the year and month of the bucket, which its later inserts,
-incremental refreshes and `ducklake_merge_adjacent_files` keep (a 90-day range reads the files of 4 months), and a
-DuckDB table is written in the bucket's order (an incremental refresh appends the groups it changes after the others).
+rows of the group. `histogram(x)` and `count(DISTINCT x)` store a histogram of `x` (each distinct value and its
+number of rows), which grows with the distinct values per group: it suits fine grains (a few sessions per person),
+not coarse ones (the sessions per country and day). Other aggregates (`median`, ...) are stored as they are. A
+materialization storing a time bucket (see Time ranges below) is clustered by it (partitioned by month on DuckLake,
+sorted on DuckDB), so that a range filter reads only the matching files and row groups.
 Physical table names include a persisted allocation ID, so identically named views in different schemas or
 databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
@@ -739,25 +732,10 @@ its aggregates, the query's dimensions and `WHERE` clause can be computed from t
 `YEAR(orders.order_date)` from `orders.order_date`), and the materialization is fresh. Grouping by fewer dimensions
 rolls the stored groups up (`SUM` of sums, sum of sums divided by sum of counts for `AVG`, ...); aggregates stored as
 they are only answer queries at the materialization's own grain. When several materializations qualify, the one with
-the fewest dimensions (the fewest groups to aggregate) is read; one storing every aggregate is preferred to one
-deriving some of them (below). Derived metrics combine blocks read from
-materializations and blocks computed from the sources.
-
-**Distinct counts from the stored dimensions.** A metric `count(DISTINCT k) [FILTER (f)]` that the materialization does
-not store is still answered when `k` and `f` can be computed from the stored dimensions (including the tables joined
-back, below): the distinct values of `k` are counted over the stored groups, which is exact because `k` and `f` take
-one value in a group. No state is stored for it. For example, a materialization at the grain
-`(events.distinct_id, events.identity_uuid, events.utc_hour)` answers the people per day, the identities being
-joined back through the resolved identity (the view of "Product analytics" below):
-
-```sql
--- events.people AS count(DISTINCT identities.uuid)
-SELECT * FROM SEMANTIC_VIEW(product_analytics
-  DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people);
-```
-
-A materialization storing the metric as a state is preferred. Only the aggregates of a query's own blocks are derived
-this way, not those of the aggregating dimensions below.
+the fewest dimensions (the fewest groups to aggregate) is read. Derived metrics combine blocks read from
+materializations and blocks computed from the sources. A `count(DISTINCT k)` the materialization does not store is
+still answered when `k` can be computed from its stored dimensions (the people per day from a materialization per
+person and hour).
 
 **Joining tables back.** A materialization storing a relationship's key (its referencing columns or dimension, or the
 referenced key) also serves the dimensions of the referenced table and of the tables it references: they are joined to
@@ -776,8 +754,8 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 that table, as a metric or as an ad-hoc aggregate of its `METRICS`, at a grain from which the relationship's key can be
 computed (possibly through tables joined back): the stored states are rolled up per key, instead of aggregating the
 source rows. This applies wherever the member is used: as a dimension, in `WHERE`, and as a dimension of another
-table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are (`median`, ...) only answer at the
-materialization's own grain.
+table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are (`median`, ...) only
+answer at the materialization's own grain.
 
 For example, first and last events per identity, with identity merges resolved when reading (the relationship keyed by
 a dimension above), and every source of the materialization a raw, append-only table:
@@ -806,132 +784,28 @@ and require `MAX_STALENESS` to be read. Prepared statements check freshness agai
 `SHOW SEMANTIC MATERIALIZATIONS` tells whether each materialization is usable and why not (or that it is read with
 inserted rows).
 
-**Time zones.** A value computed from a `TIMESTAMP WITH TIME ZONE` (a `DATE` cast, `date_trunc`, `date_part`,
-`current_date`, ...) depends on the session's `TimeZone` and `Calendar`. A materialization storing such values
-records the setting it was added in (`TIME_ZONE = '<zone>'` picks another zone; a `Calendar` other than gregorian is
-recorded too), builds and refreshes in it whatever the session, and is read only by sessions with the same
-`TimeZone` and `Calendar`: other sessions read the sources, even within `MAX_STALENESS` (`SHOW SEMANTIC
-MATERIALIZATIONS` tells why). Its `time_zone` column shows the zone (`UTC (japanese)` with a calendar), and is NULL
-for a materialization independent of the setting: `date_trunc('hour', timezone('UTC', ts))` is readable from every
-zone. A zone-dependent expression inside a subquery is not detected.
+**Time zones.** A materialization storing values computed from a `TIMESTAMP WITH TIME ZONE` (a `DATE` cast,
+`date_trunc`, ...) records the session's `TimeZone` (or `TIME_ZONE = '<zone>'`) and is read only by sessions in that
+zone. Buckets of UTC, such as `date_trunc('hour', timezone('UTC', ts))`, are readable from every zone (its `time_zone`
+column in `SHOW SEMANTIC MATERIALIZATIONS` is NULL).
 
-**Time ranges.** A materialization storing a UTC bucket of a `TIMESTAMP WITH TIME ZONE` column of a block's table,
-`date_trunc('<minute | hour | day>', timezone('UTC', ts))` (directly or through a dimension defined as it), answers
-range filters on that column (or a dimension defined as it), which its stored dimensions cannot compute: `ts >= A`,
-`ts > A`, `ts < B`, `ts <= B`, flipped (`A <= ts`), or `ts BETWEEN A AND B`, with constant bounds (literals, strings
-read as instants of the session's zone, parameters), at most one lower and one upper bound, the other conjuncts of the
-`WHERE` clause computed from the stored dimensions as usual. Every aggregate of the block must have a mergeable state.
+**Time ranges.** A materialization storing a UTC minute, hour or day of a timestamp column also answers range filters
+on that column (`ts >= A AND ts < B`, `BETWEEN`, with constant bounds): the buckets wholly inside the range are read
+from the materialization, and the partial buckets at its edges from the sources. Stored minutes and hours also answer
+coarser buckets in the session's zone (`date_trunc('day', ts)`, `metric_time.week`, ...) when the zone's offsets are
+whole hours over the range, as for `Europe/Paris`; other zones read the sources.
 
 ```sql
 -- events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")), stored
-SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits
-  WHERE events."timestamp" >= '2026-01-02 10:30' AND events."timestamp" < '2026-03-29 22:00');
-```
-
-The buckets lying wholly inside the range are read from the stored rows (with the rows inserted since, when read with
-them), and the rows of the range in the partial buckets at its edges (10:30 to 11:00 above; none at the end, which is
-aligned) are aggregated from the sources into states with the same columns, filtered on `ts` alone so that DuckLake
-prunes their files; both are rolled up together. When a bound is aligned on a stored bucket, the sub-select of its
-edge folds to an empty result when the query is planned (the plan shows an empty result): no source row is read. Bounds
-passed as parameters (`$1`) are not evaluated when planning, so the offsets of coarser buckets (below) are checked over
-the default 1970 to 2100. The edges are read from the sources as they are now, so within
-`MAX_STALENESS` they are fresher than the stored buckets. Buckets of other zones do not answer range filters: when
-clocks go back, a local hour spans two hours of instants.
-
-**Coarser buckets in other zones.** The same UTC buckets of a minute or an hour also answer coarser buckets of `ts` in
-the session's zone or in a constant zone: `date_trunc('<hour | day | week | month | quarter | year>', ts)`,
-`CAST(ts AS DATE)`, `metric_time.day`, `.week`, ... (for a table whose `TIME` is `ts`), and the same over
-`timezone('<zone>', ts)`, alone or inside other expressions, with or without a range filter. Each is computed from the
-start of the stored bucket, on which it is constant when, over the query's range, every UTC offset of the zone is a
-whole number of the stored unit and changes at the start of a stored bucket: `Europe/Paris` days, DST included, are
-unions of UTC hours. The offsets are checked once per zone and range, at daily steps (and every bucket of the days
-they change), between the range's bounds evaluated when planning (from 1970 to 2100 without them), rounded out to
-whole UTC days and up to 2200 (zones keep their last rule after their last change). A range reaching before 1900 reads
-the sources: zones kept local mean times until then. Without a lower bound, the check starts in 1970 (or at an
-earlier upper bound). In a zone with other offsets over the range (`Asia/Kolkata` or `America/St_Johns` from UTC
-hours, `America/Caracas` before 2016, `America/Moncton`, which changed at 00:01 local time until 2006), the query
-reads the sources. Coarser buckets are computed from stored minutes and hours only (not from stored days), not from buckets of other
-zones, and not in a `Calendar` other than gregorian.
-
-```sql
 SET TimeZone = 'Europe/Paris';
--- a 30-day sparkline per person, from events.utc_hour
 SELECT * FROM SEMANTIC_VIEW(product_analytics
   DIMENSIONS events.identity_uuid, date_trunc('day', events."timestamp") METRICS events.event_count
-  WHERE events."timestamp" >= '2026-03-01' AND events."timestamp" < '2026-03-31');
+  WHERE events."timestamp" >= '2026-03-01 10:30' AND events."timestamp" < '2026-03-31');
 ```
 
-**Product analytics.** One materialization of the raw events, at the grain of a person's distinct id and the UTC hour,
-serves the People list and the people-over-time charts of a product analytics model (events keyed to identities
-through the table of identity merges):
-
-```sql
-CREATE SEMANTIC VIEW product_analytics
-  TABLES (
-    events     AS lake.pa.events PRIMARY KEY (uuid) TIME ("timestamp"),
-    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
-                   FROM lake.pa.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
-    identities AS lake.pa.identities PRIMARY KEY (uuid))
-  RELATIONSHIPS (
-    events (distinct_id)            REFERENCES overrides,
-    events (resolved_identity_uuid) REFERENCES identities)
-  FACTS (PRIVATE events.resolved_identity_uuid AS COALESCE(overrides.identity_uuid, events.identity_uuid))
-  DIMENSIONS (
-    events.distinct_id   AS events.distinct_id,
-    events.identity_uuid AS events.identity_uuid,
-    events.utc_hour      AS date_trunc('hour', timezone('UTC', events."timestamp")),
-    events.utc_day       AS CAST(timezone('UTC', events."timestamp") AS DATE),
-    identities.uuid      AS identities.uuid,
-    identities.is_identified AS identities.is_identified,
-    identities.first_event_at AS min(events."timestamp"),
-    identities.last_event_at  AS max(events."timestamp"),
-    identities.visits    AS count(DISTINCT events.session_id))
-  METRICS (
-    events.event_count AS count(*),
-    events.visits      AS count(DISTINCT events.session_id),
-    events.first_event_at AS min(events."timestamp"),
-    events.last_event_at  AS max(events."timestamp"),
-    events.people      AS count(DISTINCT identities.uuid));
-
-ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN lake.pa
-  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
-```
-
-The materialization depends on no time zone (its `time_zone` is NULL, so every session reads it), is refreshed
-incrementally, and is read with the events inserted since its last refresh. It serves, in any session zone with whole-hour
-offsets:
-
-- the **People list**: `identities.uuid`, its aggregated dimensions (`identities.first_event_at`, `identities.last_event_at`, `identities.visits`) and metrics
-  (`events.event_count`), all-time or in a range, joined back to the `identities` through the resolved
-  identity: a merge appended to the overrides changes the result without a refresh;
-- **sparklines**: the same (`identities.uuid` with `events.event_count`, `events.visits`) grouped by `date_trunc('day', events."timestamp")` in a range, in the session's zone;
-- **people over time**: `DIMENSIONS metric_time.day METRICS events.people` (or per `identities.is_identified`),
-  counting the identities over the stored groups;
-- **activity**: the events per UTC day of each person over the last 90 days, one row per person and active day:
-
-  ```sql
-  SELECT * FROM SEMANTIC_VIEW(product_analytics
-    DIMENSIONS identities.uuid, events.utc_day METRICS events.event_count
-    WHERE events.utc_hour >= date_trunc('day', timezone('UTC', now())) - INTERVAL 89 DAY);
-  ```
-
-  `events.utc_day` is computed from the stored hour, and the filter on the stored hour reads no event table;
-  `now()` is evaluated once per query, so the window moves without a refresh. Days without events have no row
-  (`map(list(utc_day), list(event_count))` grouped by `uuid` makes one map per person). Filtering
-  `events."timestamp" >= now() - INTERVAL 90 DAY` instead also aggregates the sources of its partial first hour. The
-  days are UTC days: days of the session's zone would make the stored values depend on it (see Time zones). A
-  `histogram(events.utc_day)` metric would return the same counts as one map per person, but its merge holds every
-  person's map in memory at once (below).
-
-The first and last event times and the visits of a person are aggregating dimensions rolled up from the stored
-`MIN` / `MAX` states and histograms: no event table is read for the all-time list, nor for a range other than its
-partial-bucket edges. Without `events.first_event_at` and `events.last_event_at` among the materialization's metrics,
-those two would be read from the sources, by a sub-select over all the events.
-Deleted events make the materialization stale
-until its next `REFRESH ... INCREMENTAL`. [docs/benchmarks.md](docs/benchmarks.md#product-analytics-reads) measures
-these reads on 10M events, and `test/sql/semantic_layer/materializations_product_analytics_ducklake.test` runs the
-whole scenario in UTC and `Europe/Paris` against the sources.
+`benchmark/product_analytics/setup.sql` is a complete example: events keyed to identities through identity merges,
+and one materialization per person and UTC hour serving the active people, people over time and per-day activity
+([measurements](docs/benchmarks.md#product-analytics-queries)).
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
