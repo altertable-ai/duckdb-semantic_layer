@@ -298,6 +298,12 @@ private:
 			return nullptr;
 		}
 		auto ref = SemanticMarkers::Classify(expr);
+		if (ref.Is(SemanticRefKind::NONE) && expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    compiler.IsAggregate(expr)) {
+			// an aggregating dimension, expanded: not a value of a stored row (it is read joined back, as a child
+			// aggregate)
+			return nullptr;
+		}
 		if (ref.Is(SemanticRefKind::NONE)) {
 			// ExpandMembers copies the node: its children are those of `expanded`, in the same order
 			vector<reference<const ParsedExpression>> expanded_children;
@@ -829,14 +835,11 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 	auto block = atom.BlockKey();
 	// nested in the query (correlated with its rows)
 	auto alias = aliases.NestedPrefix() + "mat";
-	auto match = [&](const SemanticMaterialization &materialization, idx_t b,
+	// a materialization storing the aggregate is preferred to one deriving it (a distinct count of stored dimensions)
+	auto match = [&](bool derive, const SemanticMaterialization &materialization, idx_t b,
 	                 SemanticStoredDimensions stored) -> StoredRead {
 		auto atoms = StoredAtoms(materialization.blocks[b], {&atom}, StoresChildAggregate);
-		if (atoms.empty()) {
-			return {};
-		}
-		auto value = SemanticGroupValueExpression(*atoms[0], alias);
-		if (!value) {
+		if (atoms.empty() && !derive) {
 			return {};
 		}
 		for (auto &alternative : keys) {
@@ -844,6 +847,11 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 			                                               StoredTimeBuckets(context, model, *stored, nullptr, block),
 			                                               block, alias, compiler, aliases),
 			                   make_uniq<SemanticMaterializedRead>()};
+			auto value = atoms.empty() ? DerivedDistinctCount(atom, *result.scope)
+			                           : SemanticGroupValueExpression(*atoms[0], alias);
+			if (!value) {
+				return {};
+			}
 			vector<const ParsedExpression *> exprs;
 			for (auto &key : alternative) {
 				exprs.push_back(key.get());
@@ -856,7 +864,18 @@ SemanticMaterializationMatcher::FindChild(const SemanticAtom &atom,
 		}
 		return {};
 	};
-	return FirstRead(atom.home, atom.context.using_relationships, block, match);
+	auto read =
+	    FirstRead(atom.home, atom.context.using_relationships, block,
+	              [&](const SemanticMaterialization &materialization, idx_t b, SemanticStoredDimensions stored) {
+		              return match(false, materialization, b, std::move(stored));
+	              });
+	if (read) {
+		return read;
+	}
+	return FirstRead(atom.home, atom.context.using_relationships, block,
+	                 [&](const SemanticMaterialization &materialization, idx_t b, SemanticStoredDimensions stored) {
+		                 return match(true, materialization, b, std::move(stored));
+	                 });
 }
 
 } // namespace duckdb

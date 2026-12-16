@@ -38,6 +38,10 @@ public:
 	//! A query dimension or WHERE condition (view level) whose column reads and child aggregations go through `map`
 	unique_ptr<ParsedExpression> MappedRow(const ParsedExpression &expr, SemanticJoinScope &scope, const string &what,
 	                                       SemanticColumnMap &map);
+	//! Whether `expr` is a call to an aggregate function (or to a macro whose body aggregates)
+	bool IsAggregate(const ParsedExpression &expr) {
+		return analyzer.IsAggregate(expr);
+	}
 	//! A query dimension or WHERE condition in an aggregation block: Row() with the column reads shifted by the block's
 	//! `offsets` (SemanticModel::offsets). The block's aggregates, FILTERs and NON ADDITIVE BY are not shifted.
 	unique_ptr<ParsedExpression> ShiftedRow(const ParsedExpression &expr, SemanticJoinScope &scope, const string &what,
