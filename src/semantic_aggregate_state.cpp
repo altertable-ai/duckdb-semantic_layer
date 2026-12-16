@@ -60,7 +60,7 @@ static string AggregateName(const FunctionExpression &function) {
 
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type) {
 	auto &function = expr.Cast<FunctionExpression>();
-	if (function.Distinct() || function.ExportState() || (function.OrderBy() && !function.OrderBy()->orders.empty())) {
+	if (function.Distinct() || function.ExportState() || HasOrderBy(function)) {
 		return SemanticAggregateKind::OPAQUE;
 	}
 	auto name = AggregateName(function);

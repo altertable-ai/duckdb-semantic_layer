@@ -537,9 +537,7 @@ private:
 		for (auto &expr : Parser::GetBuiltinParser().ParseExpressionList(Join(delta_columns, ", "))) {
 			delta->select_list.push_back(std::move(expr));
 		}
-		auto unions = make_uniq<SetOperationNode>();
-		unions->setop_type = SetOperationType::UNION_BY_NAME;
-		unions->setop_all = true;
+		vector<unique_ptr<QueryNode>> signed_parts;
 		for (auto &part : parts) {
 			auto signed_part = make_uniq<SelectNode>();
 			signed_part->select_list.push_back(make_uniq<StarExpression>());
@@ -547,10 +545,10 @@ private:
 			sign->SetAlias(Identifier("__sv_sign"));
 			signed_part->select_list.push_back(std::move(sign));
 			signed_part->from_table = make_uniq<SubqueryRef>(std::move(part.first), Identifier("__sv_part"));
-			unions->children.push_back(std::move(signed_part));
+			signed_parts.push_back(std::move(signed_part));
 		}
 		GroupByAll(*delta);
-		delta->from_table = MakeSubqueryRef(std::move(unions), "__sv_parts");
+		delta->from_table = MakeSubqueryRef(UnionAllByName(std::move(signed_parts)), "__sv_parts");
 		CreateTempTableAs("__sv_delta", MakeSelectStatement(std::move(delta)));
 		// merge it: stored state + delta
 		vector<string> matches;

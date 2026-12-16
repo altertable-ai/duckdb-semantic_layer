@@ -619,8 +619,7 @@ unique_ptr<ParsedExpression> DerivedDistinctCount(const SemanticAtom &atom, Stor
 		return nullptr;
 	}
 	auto &function = atom.aggregate->Cast<FunctionExpression>();
-	auto ordered = function.OrderBy() && !function.OrderBy()->orders.empty();
-	if (!function.Distinct() || function.ExportState() || ordered || ArgumentCount(function) != 1 ||
+	if (!function.Distinct() || function.ExportState() || HasOrderBy(function) || ArgumentCount(function) != 1 ||
 	    !StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "count")) {
 		return nullptr;
 	}
@@ -706,16 +705,6 @@ unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMa
 		return SemanticStateExpressions(stored_block.atoms[atom], compiled);
 	};
 	SemanticQueryCompiler compiler(model, context);
-	auto union_all = [](vector<unique_ptr<QueryNode>> children) -> unique_ptr<QueryNode> {
-		if (children.size() == 1) {
-			return std::move(children[0]);
-		}
-		auto result = make_uniq<SetOperationNode>();
-		result->setop_type = SetOperationType::UNION_BY_NAME;
-		result->setop_all = true;
-		result->children = std::move(children);
-		return std::move(result);
-	};
 	auto stored = make_uniq<SelectNode>();
 	stored->select_list.push_back(make_uniq<StarExpression>());
 	stored->from_table = std::move(table);
@@ -728,7 +717,7 @@ unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMa
 		vector<unique_ptr<QueryNode>> children;
 		children.push_back(std::move(rows));
 		children.push_back(std::move(compiler.CompileStates(materialization.spec, block, states, options)->node));
-		rows = union_all(std::move(children));
+		rows = UnionAllByName(std::move(children));
 	}
 	if (range) {
 		// the whole buckets of the range, and the rows of its partial buckets at the edges, as states from the sources
@@ -751,7 +740,7 @@ unique_ptr<TableRef> SemanticMaterializationMatcher::StoredRows(const SemanticMa
 			};
 			children.push_back(std::move(compiler.CompileStates(materialization.spec, block, states, options)->node));
 		}
-		rows = union_all(std::move(children));
+		rows = UnionAllByName(std::move(children));
 	}
 	return MakeSubqueryRef(std::move(rows), alias);
 }

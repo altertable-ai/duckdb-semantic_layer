@@ -22,20 +22,6 @@ namespace duckdb {
 
 namespace {
 
-//! `expr` when it is a plain call name(<arguments>) (no DISTINCT, FILTER or ORDER BY), else null
-optional_ptr<const FunctionExpression> PlainCall(const ParsedExpression &expr, const char *name, idx_t arguments) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
-		return nullptr;
-	}
-	auto &function = expr.Cast<FunctionExpression>();
-	if (function.IsOperator() || function.Distinct() || function.Filter() ||
-	    (function.OrderBy() && !function.OrderBy()->orders.empty()) || ArgumentCount(function) != arguments ||
-	    !StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), name)) {
-		return nullptr;
-	}
-	return &function;
-}
-
 //! The string value of constant `expr`, or empty
 string StringConstant(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::CONSTANT) {
@@ -137,14 +123,6 @@ unique_ptr<ParsedExpression> UnitInterval(const string &unit) {
 	return make_uniq<CastExpression>(LogicalType::INTERVAL, StringLiteral("1 " + unit));
 }
 
-unique_ptr<ParsedExpression> Binary(const string &op, unique_ptr<ParsedExpression> left,
-                                    unique_ptr<ParsedExpression> right) {
-	vector<unique_ptr<ParsedExpression>> children;
-	children.push_back(std::move(left));
-	children.push_back(std::move(right));
-	return Call(op, std::move(children), true);
-}
-
 //! timezone(<zone>, value): the wall clock of an instant, or the instant of a wall clock
 unique_ptr<ParsedExpression> InZone(const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> value) {
 	vector<unique_ptr<ParsedExpression>> children;
@@ -168,7 +146,7 @@ unique_ptr<ParsedExpression> BucketStart(const SemanticTimeBucket &bucket, uniqu
 
 //! The first instant after bucket `h`
 unique_ptr<ParsedExpression> BucketEnd(const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> h) {
-	return InZone(bucket, Binary("+", std::move(h), UnitInterval(bucket.UnitName())));
+	return InZone(bucket, BinaryOperator("+", std::move(h), UnitInterval(bucket.UnitName())));
 }
 
 //! The bound's value as an instant (as the comparison with the column casts it)
@@ -179,18 +157,6 @@ unique_ptr<ParsedExpression> Instant(const SemanticRangeBound &bound) {
 //! P(value): value <comparison> bound
 unique_ptr<ParsedExpression> Satisfies(const SemanticRangeBound &bound, unique_ptr<ParsedExpression> value) {
 	return Compare(bound.comparison, std::move(value), bound.value->Copy());
-}
-
-//! CASE WHEN condition THEN then ELSE otherwise END
-unique_ptr<ParsedExpression> Case(unique_ptr<ParsedExpression> condition, unique_ptr<ParsedExpression> then,
-                                  unique_ptr<ParsedExpression> otherwise) {
-	auto result = make_uniq<CaseExpression>();
-	CaseCheck check;
-	check.when_expr = std::move(condition);
-	check.then_expr = std::move(then);
-	result->CaseChecksMutable().push_back(std::move(check));
-	result->ElseMutable() = std::move(otherwise);
-	return std::move(result);
 }
 
 unique_ptr<ParsedExpression> Infinity(bool negative) {
@@ -244,18 +210,6 @@ bool IsCoarseBucket(const ParsedExpression &expr, const ParsedExpression &ts, st
 	}
 	auto timestamp = PlainCast(day->Child(), {"timestamp", "timestamp_us", "datetime"});
 	return IsZonedTimestamp(timestamp ? timestamp->Child() : day->Child(), ts, zone);
-}
-
-//! `expr` with `ts` replaced by `value`
-unique_ptr<ParsedExpression> Substitute(const ParsedExpression &expr, const ParsedExpression &ts,
-                                        const ParsedExpression &value) {
-	if (expr.Equals(ts)) {
-		return value.Copy();
-	}
-	auto result = expr.Copy();
-	ParsedExpressionIterator::EnumerateChildren(
-	    *result, [&](unique_ptr<ParsedExpression> &child) { child = Substitute(*child, ts, value); });
-	return result;
 }
 
 timestamp_t StartOfYear(int32_t year) {
@@ -479,7 +433,7 @@ unique_ptr<ParsedExpression> WholeBucketsEnd(const SemanticTimeRange &range) {
 	auto next = [&]() {
 		return BucketEnd(bucket, BucketOf(bucket, Instant(upper)));
 	};
-	auto last_instant = Binary("-", next(), UnitInterval("microsecond"));
+	auto last_instant = BinaryOperator("-", next(), UnitInterval("microsecond"));
 	return Case(Satisfies(upper, std::move(last_instant)), next(),
 	            BucketStart(bucket, BucketOf(bucket, Instant(upper))));
 }
@@ -497,8 +451,8 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 		conditions.push_back(Satisfies(*range.lower, BucketStart(bucket, bucket_value->Copy())));
 	}
 	if (range.upper) {
-		conditions.push_back(
-		    Satisfies(*range.upper, Binary("-", BucketEnd(bucket, bucket_value->Copy()), UnitInterval("microsecond"))));
+		conditions.push_back(Satisfies(
+		    *range.upper, BinaryOperator("-", BucketEnd(bucket, bucket_value->Copy()), UnitInterval("microsecond"))));
 	}
 	// the same bounds on the bucket column itself, compared with constants, so that they are pushed into its scan:
 	// h >= timezone('UTC', C1) and h + 1 <unit> <= timezone('UTC', C2). The bucket is a UTC one: only those answer
@@ -511,7 +465,7 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 	if (range.upper) {
 		conditions.push_back(
 		    Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(bucket_value),
-		            Binary("-", InZone(bucket, WholeBucketsEnd(range)), UnitInterval(bucket.UnitName()))));
+		            BinaryOperator("-", InZone(bucket, WholeBucketsEnd(range)), UnitInterval(bucket.UnitName()))));
 	}
 	return AndAll(std::move(conditions));
 }

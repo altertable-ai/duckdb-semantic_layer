@@ -671,14 +671,9 @@ private:
 		if (entry.null_order == OrderByNullType::NULLS_LAST) {
 			auto counted = window("count");
 			counted->GetArgumentsMutable().emplace_back(value->Copy());
-			CaseCheck has_nulls;
-			has_nulls.when_expr =
-			    Compare(ExpressionType::COMPARE_GREATERTHAN, window("count_star"), std::move(counted));
-			has_nulls.then_expr = ConstantExpression::FromValue(Value());
-			auto case_expr = make_uniq<CaseExpression>();
-			case_expr->CaseChecksMutable().push_back(std::move(has_nulls));
-			case_expr->ElseMutable() = std::move(last_value);
-			last_value = std::move(case_expr);
+			// with NULLs, the last value of the order is NULL
+			last_value = Case(Compare(ExpressionType::COMPARE_GREATERTHAN, window("count_star"), std::move(counted)),
+			                  ConstantExpression::FromValue(Value()), std::move(last_value));
 		}
 		value->SetAlias(Identifier("__sv_na"));
 		last_value->SetAlias(Identifier("__sv_last"));
