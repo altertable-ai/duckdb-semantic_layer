@@ -179,12 +179,11 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		throw BinderException("%s: materializations cannot be stored in the %s database", what,
 		                      catalog->GetName().GetIdentifierName());
 	}
-	auto type = catalog->GetCatalogType();
-	if (type != "duckdb" && type != "ducklake") {
+	if (!SemanticStoresMaterializations(*catalog)) {
 		throw BinderException("%s: materializations are stored in DuckDB "
 		                      "databases or DuckLake catalogs, not in "
 		                      "\"%s\" (%s)",
-		                      what, catalog->GetName().GetIdentifierName(), type);
+		                      what, catalog->GetName().GetIdentifierName(), catalog->GetCatalogType());
 	}
 	result->storage_catalog = catalog->GetName().GetIdentifierName();
 	result->storage_schema = parsed.storage_schema.empty() ? SEMANTIC_MATERIALIZATION_SCHEMA : parsed.storage_schema;

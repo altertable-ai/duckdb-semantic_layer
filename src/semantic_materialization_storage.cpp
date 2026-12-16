@@ -10,6 +10,7 @@
 #include "duckdb/common/to_string.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "semantic_catalog_lookup.hpp"
+#include "semantic_change_tracking.hpp"
 #include "semantic_definition_exception.hpp"
 #include "semantic_lowering.hpp"
 
@@ -428,8 +429,7 @@ vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientCont
 			continue;
 		}
 		auto &catalog = database->GetCatalog();
-		auto type = catalog.GetCatalogType();
-		if (type != "duckdb" && type != "ducklake") {
+		if (!SemanticStoresMaterializations(catalog)) {
 			continue;
 		}
 		for (auto &record :

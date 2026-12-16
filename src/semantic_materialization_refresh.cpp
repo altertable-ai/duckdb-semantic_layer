@@ -284,13 +284,17 @@ private:
 		return Execute("SELECT count(*) FROM " + table)->Collection().GetValue(0, 0).GetValue<idx_t>();
 	}
 
-	//! CREATE OR REPLACE [TEMP] TABLE <catalog>.<schema>.<table> AS <select>
+	//! CREATE OR REPLACE [TEMP] TABLE <catalog>.<schema>.<table> AS <select>, its layout set by `layout` (when given)
 	void CreateTableAs(const string &catalog, const string &schema, const string &table,
-	                   unique_ptr<SelectStatement> select, bool temporary) {
+	                   unique_ptr<SelectStatement> select, bool temporary,
+	                   const std::function<void(CreateTableInfo &info)> &layout = nullptr) {
 		auto info = make_uniq<CreateTableInfo>(MakeQualifiedName(catalog, schema, table));
 		info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
 		info->temporary = temporary;
 		info->query = std::move(select);
+		if (layout) {
+			layout(*info);
+		}
 		auto create = make_uniq<CreateStatement>();
 		create->info = std::move(info);
 		Execute(std::move(create));
@@ -298,6 +302,30 @@ private:
 
 	void CreateTempTableAs(const string &table, unique_ptr<SelectStatement> select) {
 		CreateTableAs(TEMP_CATALOG, DEFAULT_SCHEMA, table, std::move(select), true);
+	}
+
+	//! The layout of a DuckLake table clustered by the time bucket `column`: PARTITIONED BY its year and month (a
+	//! range read skips the files of other months) and SORTED BY it, which later inserts and compactions keep (the
+	//! parallel writes of a build mostly do not: its files are ordered once compacted). SORTED BY needs the
+	//! partitions anyway: DuckLake fails to write an unpartitioned SORTED BY table with several threads.
+	static void ClusterDuckLakeTable(CreateTableInfo &info, const string &column) {
+		for (auto part : {"year", "month"}) {
+			vector<unique_ptr<ParsedExpression>> children;
+			children.push_back(ColumnRef(column));
+			info.partition_keys.push_back(Call(part, std::move(children)));
+		}
+		info.sort_keys.push_back(ColumnRef(column));
+	}
+
+	//! `select` in the order of `column`
+	static unique_ptr<SelectStatement> OrderedBy(unique_ptr<SelectStatement> select, const string &column) {
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->from_table = make_uniq<SubqueryRef>(std::move(select), Identifier("__sv_built"));
+		auto order = make_uniq<OrderModifier>();
+		order->orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, ColumnRef(column));
+		node->modifiers.push_back(std::move(order));
+		return MakeSelectStatement(std::move(node));
 	}
 
 	unique_ptr<SelectStatement> States(idx_t b, const SemanticCompileOptions &options) {
@@ -310,40 +338,23 @@ private:
 		    options);
 	}
 
-	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SortDimension): a
-	//! DuckLake table is PARTITIONED BY its year and month and SORTED BY it, which its later inserts and compactions
-	//! keep (the parallel writes of a build mostly do not: its files are ordered once compacted; DuckLake fails to
-	//! write a SORTED BY table without partitions with several threads), a DuckDB table is written in its order
+	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SortDimension): a DuckLake
+	//! table with ClusterDuckLakeTable, a DuckDB table written in its order
 	void BuildBlock(idx_t b, const SemanticCompileOptions &options) {
 		auto states = States(b, options);
 		auto bucket = materialization.blocks[b].SortDimension();
-		auto info = make_uniq<CreateTableInfo>(MakeQualifiedName(state.catalog, state.schema, state.tables[b]));
-		info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
-		auto column = [&]() -> unique_ptr<ParsedExpression> {
-			return make_uniq<ColumnRefExpression>(Identifier(SemanticDimensionColumn(bucket.GetIndex())));
-		};
+		auto &table = state.tables[b];
 		if (!bucket.IsValid()) {
-			info->query = std::move(states);
-		} else if (Catalog::GetCatalog(*connection.context, Identifier(state.catalog)).GetCatalogType() == "ducklake") {
-			for (auto part : {"year", "month"}) {
-				vector<unique_ptr<ParsedExpression>> children;
-				children.push_back(column());
-				info->partition_keys.push_back(make_uniq<FunctionExpression>(part, std::move(children)));
-			}
-			info->sort_keys.push_back(column());
-			info->query = std::move(states);
-		} else {
-			auto node = make_uniq<SelectNode>();
-			node->select_list.push_back(make_uniq<StarExpression>());
-			node->from_table = make_uniq<SubqueryRef>(std::move(states), Identifier("__sv_built"));
-			auto order = make_uniq<OrderModifier>();
-			order->orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, column());
-			node->modifiers.push_back(std::move(order));
-			info->query = MakeSelectStatement(std::move(node));
+			CreateTableAs(state.catalog, state.schema, table, std::move(states), false);
+			return;
 		}
-		auto create = make_uniq<CreateStatement>();
-		create->info = std::move(info);
-		Execute(std::move(create));
+		auto column = SemanticDimensionColumn(bucket.GetIndex());
+		if (SemanticIsDuckLakeCatalog(Catalog::GetCatalog(*connection.context, Identifier(state.catalog)))) {
+			CreateTableAs(state.catalog, state.schema, table, std::move(states), false,
+			              [&](CreateTableInfo &info) { ClusterDuckLakeTable(info, column); });
+			return;
+		}
+		CreateTableAs(state.catalog, state.schema, table, OrderedBy(std::move(states), column), false);
 	}
 
 	void FullBuild(const map<string, idx_t> &snapshots) {
