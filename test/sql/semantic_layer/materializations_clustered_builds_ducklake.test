@@ -1,5 +1,5 @@
 # name: test/sql/semantic_layer/materializations_clustered_builds_ducklake.test
-# description: a materialization storing a time bucket is built clustered by it (DuckLake tables PARTITIONED BY its year and month, which their inserts, merges and compactions keep; DuckDB tables in its order), so that range filters skip the files and row groups outside their range
+# description: a materialization storing a time bucket is built clustered by it (DuckLake tables PARTITIONED BY its year and month and SORTED BY it, which their inserts, merges and compactions keep; DuckDB tables in its order), so that range filters skip the files and row groups outside their range
 # group: [semantic_layer]
 
 require semantic_layer
@@ -13,12 +13,16 @@ require icu
 statement ok
 SET TimeZone = 'UTC';
 
-# DuckLake writes ordered inputs only with one thread: builds run with several
+# builds run with several threads, whose DuckLake writes do not keep the order of their input
 statement ok
 SET threads = 4;
 
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/clustered_builds.ducklake' AS sb (DATA_PATH '{TEST_DIR}/clustered_builds_data', DATA_INLINING_ROW_LIMIT 0);
+
+# small row groups, to see their order
+statement ok
+CALL sb.set_option('parquet_row_group_size', 256);
 
 statement ok
 ATTACH ':memory:' AS mem;
@@ -68,11 +72,34 @@ CREATE MACRO stored(name) AS TABLE SELECT * FROM query_table('mem.__semantic_mat
 statement ok
 SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getvariable('tables')['hourly'], schema => '__semantic_materializations'));
 
-# the hours each data file of the DuckLake materialization in use holds
+# the hours each row group, and each data file, of the DuckLake materialization in use holds
+statement ok
+CREATE MACRO row_groups() AS TABLE
+  SELECT file_name, row_group_id, stats_min::TIMESTAMP AS first_hour, stats_max::TIMESTAMP AS last_hour
+  FROM parquet_metadata(getvariable('files')) WHERE path_in_schema = '__sv_d1';
+
 statement ok
 CREATE MACRO files() AS TABLE
-  SELECT file_name, min(stats_min::TIMESTAMP) AS first_hour, max(stats_max::TIMESTAMP) AS last_hour
-  FROM parquet_metadata(getvariable('files')) WHERE path_in_schema = '__sv_d1' GROUP BY file_name;
+  SELECT file_name, min(first_hour) AS first_hour, max(last_hour) AS last_hour FROM row_groups() GROUP BY file_name;
+
+# the row groups of a file holding hours before those of an earlier row group of the file
+statement ok
+CREATE MACRO unordered_row_groups() AS TABLE
+  SELECT * FROM (
+    SELECT *, max(last_hour) OVER (PARTITION BY file_name ORDER BY row_group_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before
+    FROM row_groups())
+  WHERE first_hour < before;
+
+# DuckLake: SORTED BY the bucket, which DuckLake's inserts and compactions keep; without a time bucket, unsorted
+query II
+SELECT t.table_name = getvariable('tables')['hourly'], list(e.expression ORDER BY e.sort_key_index)
+FROM __ducklake_metadata_sb.ducklake_sort_info i
+JOIN __ducklake_metadata_sb.ducklake_sort_expression e USING (sort_id, table_id)
+JOIN __ducklake_metadata_sb.ducklake_table t USING (table_id)
+WHERE i.end_snapshot IS NULL AND t.end_snapshot IS NULL AND t.table_name LIKE 'clustered_builds__%'
+GROUP BY ALL;
+----
+true	[__sv_d1]
 
 # DuckLake: one month of hours per file, the three months in separate files
 query II
@@ -145,7 +172,10 @@ SELECT count(*) FROM (
 ----
 0
 
-# compaction merges the files of each month apart
+# compaction merges the files of each month apart, in order of the bucket
+statement ok
+SET VARIABLE before_compaction = (SELECT list(file_name) FROM files());
+
 statement ok
 CALL ducklake_merge_adjacent_files('sb');
 
@@ -154,6 +184,12 @@ SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getv
 
 query II
 SELECT count(*) >= 4, count(*) FILTER (WHERE date_trunc('month', first_hour) <> date_trunc('month', last_hour)) FROM files();
+----
+true	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE file_name IN (SELECT file_name FROM unordered_row_groups()))
+FROM files() WHERE NOT list_contains(getvariable('before_compaction'), file_name);
 ----
 true	0
 

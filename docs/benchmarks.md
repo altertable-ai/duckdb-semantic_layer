@@ -294,7 +294,8 @@ Data (`benchmark/product_analytics/setup.sql`, in a local DuckLake): 100,000,000
 2026-12-01, 200,000 identities with two distinct ids each (every 20th merged into another identity), 10,000,000
 sessions of about 10 events within 30 minutes, each in one country and city. The materialization stores the event
 count, the first and last event time and the last country and city per `(distinct_id, identity_uuid, UTC hour,
-session_id)`: 14,090,261 rows, built in 14 s. The visits are the distinct sessions of the stored rows.
+session_id)`: 14,090,261 rows, built in 14 s. The visits are the distinct sessions of the stored rows. Its table is
+partitioned by the month of the UTC hour and sorted by it: the 30-day ranges read one of its three files.
 
 DuckDB v2.0.1 (the pinned submodule) + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-16. Medians of
 5 warm runs per path (CLI `.timer`), alternating paths, on a shared machine (load average about 40).
@@ -316,6 +317,13 @@ What limits the materialized queries:
   page)`, and a filter with a subquery is not served from a materialization. At 100M events it takes 0.56 s from the
   sources and 0.15 s from the materialization with the page's 50 ids as a literal list; the people query itself takes
   0.44 s.
+- **q4 reads every stored row.** Its filter on `identities.uuid` applies after the identity of the stored
+  `distinct_id` is resolved through the merges, so it reaches no stored column, whatever the table's order.
+- **The order within a month.** A build's parallel writes leave its row groups mostly out of order (about 300 of a
+  month's 720 hours each); once an incremental refresh and `ducklake_merge_adjacent_files` rewrite a month, its row
+  groups hold about 18 hours each and ranges shorter than a month read about 40% fewer bytes (7 days: 25 to 16 MB).
+  Day partitions prune exactly but cost more than they save: reading 30 to 90 files, q1, q2 and q4 took 37 to 67%
+  longer.
 
 ```bash
 VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make

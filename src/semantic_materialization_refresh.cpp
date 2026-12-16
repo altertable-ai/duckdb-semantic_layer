@@ -311,8 +311,9 @@ private:
 	}
 
 	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SemanticSortDimension): a
-	//! DuckLake table is PARTITIONED BY its year and month, which its later inserts and compactions keep (DuckLake
-	//! does not write ordered inputs with several threads), a DuckDB table is written in its order
+	//! DuckLake table is PARTITIONED BY its year and month and SORTED BY it, which its later inserts and compactions
+	//! keep (the parallel writes of a build mostly do not: its files are ordered once compacted; DuckLake fails to
+	//! write a SORTED BY table without partitions with several threads), a DuckDB table is written in its order
 	void BuildBlock(idx_t b, const SemanticCompileOptions &options) {
 		auto states = States(b, options);
 		auto bucket = SemanticSortDimension(model, materialization, b);
@@ -329,6 +330,7 @@ private:
 				children.push_back(column());
 				info->partition_keys.push_back(make_uniq<FunctionExpression>(part, std::move(children)));
 			}
+			info->sort_keys.push_back(column());
 			info->query = std::move(states);
 		} else {
 			auto node = make_uniq<SelectNode>();

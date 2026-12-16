@@ -719,8 +719,10 @@ that coarser queries and incremental refreshes stay exact: `SUM` stores a sum an
 `COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
 its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
 rows of the group. Other aggregates (`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. A
-materialization storing a time bucket (see Time ranges below) is clustered by it (partitioned by month on DuckLake,
-sorted on DuckDB), so that a range filter reads only the matching files and row groups.
+materialization storing a time bucket (see Time ranges below) is clustered by it, so that a range filter reads only
+the matching files and row groups: on DuckLake, `PARTITIONED BY` the year and month of the bucket and `SORTED BY` it
+(kept by inserts and compactions; the parallel writes of a build are ordered once compacted), on DuckDB, written in
+its order.
 Physical table names include a persisted allocation ID, so identically named views in different schemas or
 databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
