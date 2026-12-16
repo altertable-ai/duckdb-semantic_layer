@@ -597,15 +597,11 @@ vector<const SemanticMaterializedAtom *> StoredAtoms(const SemanticMaterializedB
 //! counting the distinct ones of the groups is exact. Null when `atom` is not such an aggregate, or the stored rows
 //! cannot compute `k` or `f`.
 unique_ptr<ParsedExpression> DerivedDistinctCount(const SemanticAtom &atom, StoredBlockScope &scope) {
-	if (!atom.row_filters.empty() || atom.aggregate->GetExpressionClass() != ExpressionClass::FUNCTION) {
+	if (!atom.row_filters.empty() || atom.aggregate->GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    ClassifySemanticAggregate(*atom.aggregate, LogicalType::BIGINT) != SemanticAggregateKind::COUNT_DISTINCT) {
 		return nullptr;
 	}
 	auto &function = atom.aggregate->Cast<FunctionExpression>();
-	auto ordered = function.OrderBy() && !function.OrderBy()->orders.empty();
-	if (!function.Distinct() || function.ExportState() || ordered || ArgumentCount(function) != 1 ||
-	    !StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "count")) {
-		return nullptr;
-	}
 	auto key = scope.Rewrite(Argument(function, 0));
 	if (!key) {
 		return nullptr;
