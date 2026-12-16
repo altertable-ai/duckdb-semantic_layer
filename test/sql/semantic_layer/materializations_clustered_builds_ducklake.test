@@ -1,0 +1,189 @@
+# name: test/sql/semantic_layer/materializations_clustered_builds_ducklake.test
+# description: a materialization storing a time bucket is built clustered by it (DuckLake tables PARTITIONED BY its year and month, which their inserts, merges and compactions keep; DuckDB tables in its order), so that range filters skip the files and row groups outside their range
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+# DuckLake writes ordered inputs only with one thread: builds run with several
+statement ok
+SET threads = 4;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/clustered_builds.ducklake' AS sb (DATA_PATH '{TEST_DIR}/clustered_builds_data', DATA_INLINING_ROW_LIMIT 0);
+
+statement ok
+ATTACH ':memory:' AS mem;
+
+# 20,000 events of 500 distinct ids over 1000 hours (2025-12-30 to 2026-02-10), the newest inserted first
+statement ok
+CREATE TABLE sb.main.events AS
+SELECT range AS uuid, TIMESTAMPTZ '2026-02-10 16:00:00+00' - to_minutes(range * 3) AS "timestamp",
+       'd' || (hash(range) % 500) AS distinct_id
+FROM range(20000);
+
+statement ok
+CREATE SEMANTIC VIEW clustered_builds
+  TABLES (events AS sb.main.events PRIMARY KEY (uuid) TIME ("timestamp"))
+  DIMENSIONS (
+    events.distinct_id AS events.distinct_id,
+    events.utc_hour    AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    events.paris_day   AS date_trunc('day', timezone('Europe/Paris', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW clustered_builds ADD MATERIALIZATION hourly IN sb
+  AS DIMENSIONS events.distinct_id, events.utc_hour METRICS events.event_count;
+
+statement ok
+ALTER SEMANTIC VIEW clustered_builds ADD MATERIALIZATION hourly_mem IN mem
+  AS DIMENSIONS events.distinct_id, events.utc_hour METRICS events.event_count;
+
+# a bucket of another zone orders too, when no UTC bucket is stored
+statement ok
+ALTER SEMANTIC VIEW clustered_builds ADD MATERIALIZATION paris_daily IN mem
+  AS DIMENSIONS events.distinct_id, events.paris_day METRICS events.event_count;
+
+# no time bucket: built as before
+statement ok
+ALTER SEMANTIC VIEW clustered_builds ADD MATERIALIZATION by_id IN sb
+  AS DIMENSIONS events.distinct_id METRICS events.event_count;
+
+# the physical table of each materialization
+statement ok
+SET VARIABLE tables = (SELECT map(list(regexp_extract(table_name, '^clustered_builds__(.*)__\d+__', 1)), list(table_name))
+  FROM duckdb_tables() WHERE schema_name = '__semantic_materializations' AND table_name LIKE 'clustered_builds__%');
+
+statement ok
+CREATE MACRO stored(name) AS TABLE SELECT * FROM query_table('mem.__semantic_materializations.' || getvariable('tables')[name]);
+
+statement ok
+SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getvariable('tables')['hourly'], schema => '__semantic_materializations'));
+
+# the hours each data file of the DuckLake materialization in use holds
+statement ok
+CREATE MACRO files() AS TABLE
+  SELECT file_name, min(stats_min::TIMESTAMP) AS first_hour, max(stats_max::TIMESTAMP) AS last_hour
+  FROM parquet_metadata(getvariable('files')) WHERE path_in_schema = '__sv_d1' GROUP BY file_name;
+
+# DuckLake: one month of hours per file, the three months in separate files
+query II
+SELECT count(*), count(*) FILTER (WHERE date_trunc('month', first_hour) <> date_trunc('month', last_hour)) FROM files();
+----
+3	0
+
+query I
+SELECT count(*) FROM ducklake_list_files('sb', getvariable('tables')['by_id'], schema => '__semantic_materializations');
+----
+1
+
+# DuckDB tables: in order of the bucket (one thread scans in storage order)
+statement ok
+SET threads = 1;
+
+query II
+SELECT count(*) > 2048, count(*) FILTER (WHERE previous > __sv_d1)
+FROM (SELECT __sv_d1, lag(__sv_d1) OVER () AS previous FROM stored('hourly_mem'));
+----
+true	0
+
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE previous > __sv_d1)
+FROM (SELECT __sv_d1, lag(__sv_d1) OVER () AS previous FROM stored('paris_daily'));
+----
+true	0
+
+statement ok
+SET threads = 4;
+
+# the stored rows are those of the sources
+query I
+SELECT count(*) FROM (
+  SELECT * FROM SEMANTIC_VIEW(clustered_builds DIMENSIONS events.distinct_id, events.utc_hour METRICS events.event_count)
+  EXCEPT ALL
+  SELECT distinct_id, date_trunc('hour', timezone('UTC', "timestamp")), count(*) FROM sb.main.events GROUP BY ALL);
+----
+0
+
+# new hours, late events of stored hours, and an incremental refresh: the files it writes keep to one month
+statement ok
+INSERT INTO sb.main.events
+SELECT 20000 + range, TIMESTAMPTZ '2026-03-20 00:00:00+00' - to_minutes(range * 7), 'd' || (hash(range * 13) % 500)
+FROM range(5000);
+
+statement ok
+INSERT INTO sb.main.events
+SELECT 25000 + range, TIMESTAMPTZ '2026-01-10 00:00:00+00' - to_minutes(range * 5), 'd' || (hash(range * 17) % 500)
+FROM range(1000);
+
+query I
+ALTER SEMANTIC VIEW clustered_builds REFRESH MATERIALIZATION hourly INCREMENTAL;
+----
+<REGEX>:Materialization hourly refreshed \(INCREMENTAL: \d+ group\(s\) changed\)\.
+
+statement ok
+SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getvariable('tables')['hourly'], schema => '__semantic_materializations'));
+
+query II
+SELECT count(*) > 3, count(*) FILTER (WHERE date_trunc('month', first_hour) <> date_trunc('month', last_hour)) FROM files();
+----
+true	0
+
+query I
+SELECT count(*) FROM (
+  SELECT * FROM SEMANTIC_VIEW(clustered_builds DIMENSIONS events.distinct_id, events.utc_hour METRICS events.event_count)
+  EXCEPT ALL
+  SELECT distinct_id, date_trunc('hour', timezone('UTC', "timestamp")), count(*) FROM sb.main.events GROUP BY ALL);
+----
+0
+
+# compaction merges the files of each month apart
+statement ok
+CALL ducklake_merge_adjacent_files('sb');
+
+statement ok
+SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getvariable('tables')['hourly'], schema => '__semantic_materializations'));
+
+query II
+SELECT count(*) >= 4, count(*) FILTER (WHERE date_trunc('month', first_hour) <> date_trunc('month', last_hour)) FROM files();
+----
+true	0
+
+# a full refresh writes one file per month again
+statement ok
+ALTER SEMANTIC VIEW clustered_builds REFRESH MATERIALIZATION hourly FULL;
+
+statement ok
+SET VARIABLE files = (SELECT list(data_file) FROM ducklake_list_files('sb', getvariable('tables')['hourly'], schema => '__semantic_materializations'));
+
+query II
+SELECT count(*), count(*) FILTER (WHERE date_trunc('month', first_hour) <> date_trunc('month', last_hour)) FROM files();
+----
+4	0
+
+query I
+SELECT count(*) FROM (
+  SELECT * FROM SEMANTIC_VIEW(clustered_builds DIMENSIONS events.distinct_id, events.utc_hour METRICS events.event_count)
+  EXCEPT ALL
+  SELECT distinct_id, date_trunc('hour', timezone('UTC', "timestamp")), count(*) FROM sb.main.events GROUP BY ALL);
+----
+0
+
+# a range of one month is read from the stored hours, whose files of that month are one
+query I
+SELECT sql ILIKE '%clustered_builds__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(clustered_builds DIMENSIONS events.distinct_id METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-02-01'')');
+----
+true
+
+query I
+SELECT count(*) FROM files() WHERE last_hour >= TIMESTAMP '2026-01-01' AND first_hour < TIMESTAMP '2026-02-01';
+----
+1

@@ -7,6 +7,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -14,9 +15,12 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "semantic_aggregate_state.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_catalog_lookup.hpp"
@@ -306,13 +310,47 @@ private:
 		    options);
 	}
 
+	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SemanticSortDimension): a
+	//! DuckLake table is PARTITIONED BY its year and month, which its later inserts and compactions keep (DuckLake
+	//! does not write ordered inputs with several threads), a DuckDB table is written in its order
+	void BuildBlock(idx_t b, const SemanticCompileOptions &options) {
+		auto states = States(b, options);
+		auto bucket = SemanticSortDimension(model, materialization, b);
+		auto info = make_uniq<CreateTableInfo>(MakeQualifiedName(state.catalog, state.schema, state.tables[b]));
+		info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+		auto column = [&]() -> unique_ptr<ParsedExpression> {
+			return make_uniq<ColumnRefExpression>(Identifier(SemanticDimensionColumn(bucket.GetIndex())));
+		};
+		if (!bucket.IsValid()) {
+			info->query = std::move(states);
+		} else if (Catalog::GetCatalog(*connection.context, Identifier(state.catalog)).GetCatalogType() == "ducklake") {
+			for (auto part : {"year", "month"}) {
+				vector<unique_ptr<ParsedExpression>> children;
+				children.push_back(column());
+				info->partition_keys.push_back(make_uniq<FunctionExpression>(part, std::move(children)));
+			}
+			info->query = std::move(states);
+		} else {
+			auto node = make_uniq<SelectNode>();
+			node->select_list.push_back(make_uniq<StarExpression>());
+			node->from_table = make_uniq<SubqueryRef>(std::move(states), Identifier("__sv_built"));
+			auto order = make_uniq<OrderModifier>();
+			order->orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, column());
+			node->modifiers.push_back(std::move(order));
+			info->query = MakeSelectStatement(std::move(node));
+		}
+		auto create = make_uniq<CreateStatement>();
+		create->info = std::move(info);
+		Execute(std::move(create));
+	}
+
 	void FullBuild(const map<string, idx_t> &snapshots) {
 		Execute("CREATE SCHEMA IF NOT EXISTS " + QuoteIdentifier(state.catalog) + "." + QuoteIdentifier(state.schema));
 		RefreshSources sources(model, inventory.by_table, snapshots);
 		SemanticCompileOptions options;
 		options.sources = &sources;
 		for (idx_t b = 0; b < materialization.blocks.size(); b++) {
-			CreateTableAs(state.catalog, state.schema, state.tables[b], States(b, options), false);
+			BuildBlock(b, options);
 		}
 	}
 
@@ -353,7 +391,7 @@ private:
 				RefreshSources sources(model, inventory.by_table, current);
 				SemanticCompileOptions options;
 				options.sources = &sources;
-				CreateTableAs(state.catalog, state.schema, state.tables[b], States(b, options), false);
+				BuildBlock(b, options);
 				for (auto table : changed) {
 					if (table != home) {
 						auto kind = materialization.blocks[b].tables.count(table) ? "dimension table" : "child table";

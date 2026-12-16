@@ -615,6 +615,29 @@ unique_ptr<ParsedExpression> DerivedDistinctCount(const SemanticAtom &atom, Stor
 
 } // namespace
 
+optional_idx SemanticSortDimension(const SemanticModel &model, const SemanticMaterialization &materialization,
+                                   idx_t b) {
+	auto &block = materialization.blocks[b];
+	if (block.atoms.empty()) {
+		return optional_idx();
+	}
+	auto stored = StoredDimensions(model, materialization, block.atoms[0].atom.BlockKey());
+	optional_idx result;
+	for (idx_t d = 0; d < stored->size(); d++) {
+		auto bucket = RecognizeTimeBucket(model, *(*stored)[d], d);
+		if (!bucket) {
+			continue;
+		}
+		if (StringUtil::CIEquals(bucket->zone, "UTC")) {
+			return d;
+		}
+		if (!result.IsValid()) {
+			result = d;
+		}
+	}
+	return result;
+}
+
 SemanticMaterializationMatcher::SemanticMaterializationMatcher(ClientContext &context, const SemanticModel &model)
     : context(context), model(model), enabled(true),
       candidates(model.materializations.begin(), model.materializations.end()) {

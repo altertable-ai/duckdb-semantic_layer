@@ -723,8 +723,13 @@ non-NULL value of `x` to its number of rows; the roll-up merges the maps (`count
 Such a state grows with the number of distinct values per group: it suits per-identity grains (a few sessions per
 person), not coarse ones (the sessions per country per day). Reading it merges the maps of each group of the query in
 memory that DuckDB's `memory_limit` does not count and that does not spill (around 100 bytes per distinct value of each
-group, more for long strings): when the values can be computed from the stored dimensions (the days of stored hours), a count grouped by them
-answers the same question with a plain sum. Other aggregates (`median`, ...) are stored as they are.
+group, more for long strings): when the values can be computed from the stored dimensions (the days of stored hours),
+a count grouped by them answers the same question with a plain sum. Other aggregates (`median`, ...) are stored as they are.
+A materialization storing a time bucket (`date_trunc('<minute | hour | day>', timezone('<zone>', ts))`, see Time
+ranges below; the first in UTC) is built clustered by it, so that a filter on it skips the files and row groups
+outside its range: a DuckLake table is `PARTITIONED BY` the year and month of the bucket, which its later inserts,
+incremental refreshes and `ducklake_merge_adjacent_files` keep (a 90-day range reads the files of 4 months), and a
+DuckDB table is written in the bucket's order (an incremental refresh appends the groups it changes after the others).
 Physical table names include a persisted allocation ID, so identically named views in different schemas or
 databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
