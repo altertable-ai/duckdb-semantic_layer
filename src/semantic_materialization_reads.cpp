@@ -65,15 +65,17 @@ bool SharesBlockTime(const SemanticModel &model, idx_t table, const SemanticBloc
 }
 
 //! `expr` with its row-level members replaced by their definitions, so that a dimension computed from stored ones
-//! (o.yr AS YEAR(metric_time.day), metric_time.month) is recognized. A member reading another TIME than the rows of
-//! `block` (SemanticModel::TimeReader) stays a member.
+//! (o.yr AS YEAR(metric_time.day), metric_time.month) is recognized. A member that aggregates (its aggregate is not a
+//! value of a stored row: it is read joined back, as a child aggregate) or reads another TIME than the rows of `block`
+//! (SemanticModel::TimeReader) stays a member.
 unique_ptr<ParsedExpression> ExpandMembers(const SemanticModel &model, const ParsedExpression &expr,
                                            const SemanticBlockKey &block) {
 	auto ref = SemanticMarkers::Classify(expr);
 	if (ref.Is(SemanticRefKind::MEMBER)) {
 		auto &member = model.members[ref.index];
-		if (!member.IsRowLevel() || (!model.IsTimeSpine(member.table) && ReadsTimeSpine(model, *member.resolved) &&
-		                             !SharesBlockTime(model, member.table, block))) {
+		if (!member.IsRowLevel() || member.aggregates ||
+		    (!model.IsTimeSpine(member.table) && ReadsTimeSpine(model, *member.resolved) &&
+		     !SharesBlockTime(model, member.table, block))) {
 			return expr.Copy();
 		}
 		auto result = ExpandMembers(model, *member.resolved, block);
@@ -282,12 +284,6 @@ private:
 			return nullptr;
 		}
 		auto ref = SemanticMarkers::Classify(expr);
-		if (ref.Is(SemanticRefKind::NONE) && expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    compiler.IsAggregate(expr)) {
-			// an aggregating dimension, expanded: not a value of a stored row (it is read joined back, as a child
-			// aggregate)
-			return nullptr;
-		}
 		if (ref.Is(SemanticRefKind::NONE)) {
 			// ExpandMembers copies the node: its children are those of `expanded`, in the same order
 			vector<reference<const ParsedExpression>> expanded_children;
@@ -310,7 +306,8 @@ private:
 				return joined;
 			}
 		}
-		// a member ExpandMembers keeps (it reads another TIME than the stored rows) is only read joined back
+		// a member ExpandMembers keeps (it aggregates, or reads another TIME than the stored rows) is only read joined
+		// back
 		if (!row_member || SemanticMarkers::Classify(expanded).Is(SemanticRefKind::MEMBER)) {
 			return nullptr;
 		}
