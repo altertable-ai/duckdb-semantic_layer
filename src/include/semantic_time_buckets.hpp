@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -95,24 +97,23 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
                                                unique_ptr<ParsedExpression> bucket_value);
 //! Whether the buckets of `unit_seconds` of UTC instants have one UTC offset of `zone` (empty: the session's) each, a
 //! whole number of the unit: the offsets at daily steps over [from - 1 day, to + 1 day] (`from` and `to` rounded out to
-//! whole UTC days, up to 2200; false from before 1900) are whole numbers of the unit, and on a day the offset changes,
-//! it is the same at both ends of each bucket. Checked once per (zone, from, to, unit) on a side connection set to the
-//! zone; false when the check fails (an unknown zone).
+//! whole UTC days, up to 2200; false from before 1900, or when one is not known) are whole numbers of the unit, and on
+//! a day the offset changes, it is the same at both ends of each bucket. Checked once per (zone, from, to, unit) on a
+//! side connection set to the zone; false when the check fails (an unknown zone).
 bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
                           int64_t unit_seconds);
 
-//! The instants [from, to] a query reads of a column
+//! The instants [from, to] a query reads of a column, -infinity (infinity) where its first (last) one is not known
 struct SemanticInstantRange {
-	timestamp_t from;
-	timestamp_t to;
+	timestamp_t from = timestamp_t::ninfinity();
+	timestamp_t to = timestamp_t::infinity();
 
-	//! Those of a query without a range on the column: 1970-01-01 / 2100-01-01 UTC
-	static SemanticInstantRange Unbounded();
+	//! This range, with the sides it does not know taken from `other`
+	SemanticInstantRange Or(const SemanticInstantRange &other) const;
 };
 
-//! The instants a query reads of a column: the values of the bounds of `range` (null: no range), the missing ones and
-//! those that cannot be evaluated being those of SemanticInstantRange::Unbounded (or the other bound, when it is
-//! beyond)
+//! The instants the bounds of `range` (null: no range) allow: a missing bound, or one that is NULL, infinite or cannot
+//! be evaluated when planning (a parameter), is not known
 SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range);
 
 //! `expanded` (members expanded), a bucket Q(ts) of `bucket.ts` in the session's zone or in a constant zone z, over
@@ -120,11 +121,12 @@ SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<cons
 //!   date_trunc('<hour | day | week | month | quarter | year>', t),
 //!   CAST(t AS DATE) or CAST(CAST(t AS TIMESTAMP) AS DATE)
 //! with t ts or timezone('<z>', ts). `bucket` must coarsen (SemanticTimeBucket::Coarsens), the offsets of the zone
-//! over `instants` whole numbers of its unit changing at its buckets' starts (SemanticWholeOffsets), and the session's
-//! calendar gregorian.
+//! over the instants the query reads of the column (`instants`, evaluated only for such a Q; every one must be known)
+//! whole numbers of its unit changing at its buckets' starts (SemanticWholeOffsets), and the session's calendar
+//! gregorian.
 unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedExpression &expanded,
                                            const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> bucket_value,
-                                           const SemanticInstantRange &instants);
+                                           const std::function<SemanticInstantRange()> &instants);
 
 //! The finite rows of the range in the partial bucket at its start (ts < C1) or at its end (ts >= greatest(C1, C2)),
 //! `ts` being the column's value

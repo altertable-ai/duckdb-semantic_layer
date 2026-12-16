@@ -312,3 +312,44 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identifie
 true	1
 
 endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# the days of Dublin from the stored hours: its offsets are whole hours over the stored rows and those inserted since
+statement ok
+SET TimeZone = 'Europe/Dublin';
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count)');
+----
+true
+
+# a row inserted since, in 1910: Dublin ran 25 minutes 21 seconds behind UTC until 1916, so the stored hour of
+# 00:50 UTC starts on the day before that row's. The instants of the rows inserted since are those of the source's
+# statistics.
+statement ok
+INSERT INTO pa.main.events VALUES (14, '1910-01-15 00:50+00', 'i1', 's9');
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count)');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count) WHERE day < DATE '2000-01-01';
+----
+1910-01-15	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';

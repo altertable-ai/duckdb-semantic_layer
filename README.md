@@ -793,7 +793,9 @@ column in `SHOW SEMANTIC MATERIALIZATIONS` is NULL).
 on that column (`ts >= A AND ts < B`, `BETWEEN`, with constant bounds): the buckets wholly inside the range are read
 from the materialization, and the partial buckets at its edges from the sources. Stored minutes and hours also answer
 coarser buckets in the session's zone (`date_trunc('day', ts)`, `metric_time.week`, ...) when the zone's offsets are
-whole hours over the range, as for `Europe/Paris`; other zones read the sources.
+whole hours over the instants read, as for `Europe/Paris`: those of the range, and where it has no bound, those the
+column statistics of the stored rows (and of the source, for rows inserted since) hold. Other zones read the sources,
+as does a column holding infinite timestamps without a range bounding both sides.
 
 ```sql
 -- events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")), stored

@@ -249,6 +249,11 @@ private:
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);
+	//! The instants the rows read from block `block` hold in the column of its time bucket `bucket`: bounded by the
+	//! statistics of their stored bucket column, and of the column's table for the rows inserted since
+	//! (SemanticMaterializationTail); not known (infinite) when they are not
+	SemanticInstantRange StoredInstants(const SemanticMaterialization &materialization, idx_t block,
+	                                    const SemanticTimeBucket &bucket);
 	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail).
 	//! With `range`, those of its whole buckets, and the states of the rows of its partial buckets from the sources.
 	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias,

@@ -569,37 +569,40 @@ bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_
 	return result;
 }
 
-SemanticInstantRange SemanticInstantRange::Unbounded() {
-	return {StartOfYear(1970), StartOfYear(2100)};
+SemanticInstantRange SemanticInstantRange::Or(const SemanticInstantRange &other) const {
+	SemanticInstantRange result;
+	result.from = Value::IsFinite(from) ? from : other.from;
+	result.to = Value::IsFinite(to) ? to : other.to;
+	return result;
 }
 
 SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range) {
-	auto result = SemanticInstantRange::Unbounded();
+	SemanticInstantRange result;
 	if (!range) {
 		return result;
 	}
-	timestamp_t lower, upper;
 	try {
-		lower = range->lower ? EvaluateInstant(context, *range->lower->value, result.from) : result.from;
-		upper = range->upper ? EvaluateInstant(context, *range->upper->value, result.to) : result.to;
+		if (range->lower) {
+			result.from = EvaluateInstant(context, *range->lower->value, result.from);
+		}
+		if (range->upper) {
+			result.to = EvaluateInstant(context, *range->upper->value, result.to);
+		}
 	} catch (std::bad_alloc &) {
 		throw;
 	} catch (std::exception &ex) {
 		if (EndsQuery(ErrorData(ex))) {
 			throw;
 		}
-		// a bound that cannot be evaluated when planning (a parameter): the defaults
-		return result;
+		// a bound that cannot be evaluated when planning (a parameter): not known
+		return SemanticInstantRange();
 	}
-	// a single bound outside the defaults: from (to) that bound
-	result.from = range->lower ? lower : MinValue(result.from, upper);
-	result.to = range->upper ? upper : MaxValue(result.to, lower);
 	return result;
 }
 
 unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedExpression &expanded,
                                            const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> bucket_value,
-                                           const SemanticInstantRange &instants) {
+                                           const std::function<SemanticInstantRange()> &instants) {
 	D_ASSERT(bucket.Coarsens());
 	// in the gregorian calendar only: another one would read the start of a bucket, timezone('UTC', h), as a date of
 	// its own
@@ -608,8 +611,11 @@ unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedE
 		return nullptr;
 	}
 	string zone;
-	if (!IsCoarseBucket(expanded, *bucket.ts, zone) ||
-	    !SemanticWholeOffsets(context, zone, instants.from, instants.to, bucket.UnitSeconds())) {
+	if (!IsCoarseBucket(expanded, *bucket.ts, zone)) {
+		return nullptr;
+	}
+	auto read = instants();
+	if (!SemanticWholeOffsets(context, zone, read.from, read.to, bucket.UnitSeconds())) {
 		return nullptr;
 	}
 	return Substitute(expanded, *bucket.ts, *BucketStart(bucket, std::move(bucket_value)));
