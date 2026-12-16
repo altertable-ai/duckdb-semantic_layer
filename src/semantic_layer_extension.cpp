@@ -8,6 +8,7 @@
 #include "semantic_layer_registry.hpp"
 #include "semantic_layer_binding.hpp"
 #include "semantic_layer_functions.hpp"
+#include "semantic_histogram_functions.hpp"
 
 namespace duckdb {
 
@@ -18,6 +19,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	auto state = make_shared_ptr<SemanticViewsState>();
 	RegisterSemanticViewsFunctions(loader, state);
+	RegisterSemanticHistogramFunctions(loader);
 	RegisterSemanticViewsBinding(loader.GetDatabaseInstance(), std::move(state));
 }
 

@@ -44,6 +44,11 @@ enum class SemanticAggregateKind : uint8_t {
 	//! inserts are merged, groups that lose rows are recomputed
 	MIN_BY,
 	MAX_BY,
+	//! state: the histogram (MAP of each distinct non-NULL value to its number of rows) of histogram(x); inserts are
+	//! merged, groups that lose rows are recomputed
+	HISTOGRAM,
+	//! state: the same histogram, for count(DISTINCT x): the aggregate is its number of keys
+	COUNT_DISTINCT,
 	//! any other aggregate (DISTINCT, ORDER BY, median, ...): stored as is, cannot be rolled up, recomputed per group
 	OPAQUE
 };

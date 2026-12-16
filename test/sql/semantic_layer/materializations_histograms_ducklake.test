@@ -1,0 +1,260 @@
+# name: test/sql/semantic_layer/materializations_histograms_ducklake.test
+# description: count(DISTINCT) per resolved identity from a materialization of the raw events: identity merges, inserted rows merged at query time, deletions, incremental refresh
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/histograms.ducklake' AS pa (DATA_PATH '__TEST_DIR__/histograms_data');
+
+statement ok
+CREATE SCHEMA pa.analytics;
+
+statement ok
+CREATE TABLE pa.main.events (uuid VARCHAR, distinct_id VARCHAR, identity_uuid VARCHAR, session_id VARCHAR);
+
+statement ok
+CREATE TABLE pa.main.identity_distinct_id_overrides (distinct_id VARCHAR, identity_uuid VARCHAR, version BIGINT);
+
+statement ok
+CREATE TABLE pa.main.identities (uuid VARCHAR, version BIGINT, is_deleted BOOLEAN);
+
+statement ok
+CREATE VIEW pa.analytics.identities AS
+  SELECT uuid FROM pa.main.identities GROUP BY uuid HAVING arg_max(is_deleted, version) = false;
+
+statement ok
+INSERT INTO pa.main.identities VALUES ('i1', 1, false), ('i2', 1, false), ('i3', 1, false);
+
+statement ok
+INSERT INTO pa.main.events VALUES
+  ('e1', 'd1', 'i1', 's1'), ('e2', 'd1', 'i1', 's1'), ('e3', 'd2', 'i1', 's1'), ('e4', 'd2', 'i1', 's2'),
+  ('e5', 'd3', 'i2', 's3');
+
+statement ok
+CREATE SEMANTIC VIEW product_analytics
+  TABLES (
+    events     AS pa.main.events PRIMARY KEY (uuid),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM pa.main.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS pa.analytics.identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)  REFERENCES overrides,
+    events (identity_key) REFERENCES identities)
+  DIMENSIONS (
+    events.distinct_id     AS events.distinct_id,
+    events.stored_identity AS events.identity_uuid,
+    events.identity_key    AS COALESCE(overrides.identity_uuid, events.identity_uuid),
+    events.session_id      AS events.session_id,
+    identities.uuid        AS identities.uuid,
+    identities.visits      AS count(DISTINCT events.session_id))
+  METRICS (
+    events.event_count AS count(*),
+    events.visits      AS count(DISTINCT events.session_id));
+
+statement ok
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events IN pa
+  AS DIMENSIONS events.distinct_id, events.stored_identity METRICS events.visits, events.event_count;
+
+query IIII
+SELECT usable, not_usable_reason, incremental, not_incremental_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL	true	NULL
+
+# the visits per identity are rolled up from the stored histograms, not read from the events
+query I
+SELECT sql ILIKE '%product_analytics__identity_events%' AND sql ILIKE '%__sv_histogram_distinct%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
+----
+true
+
+# a session over two distinct_ids of one identity counts once
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	2
+i2	1
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# an identity merge appends an override: no refresh needed
+statement ok
+CREATE TEMP TABLE before_refresh AS SELECT last_refresh FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+
+statement ok
+INSERT INTO pa.main.identity_distinct_id_overrides VALUES ('d3', 'i1', 1);
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	3
+i2	0
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+SELECT (SELECT last_refresh FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics)) = (SELECT last_refresh FROM before_refresh);
+----
+true
+
+# a new row of a new session: stored histograms plus the inserted rows
+statement ok
+INSERT INTO pa.main.events VALUES ('e6', 'd1', 'i1', 's4');
+
+query II
+SELECT usable, not_usable_reason ILIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	true
+
+query I
+SELECT sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	4
+i2	0
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION identity_events;
+----
+Materialization identity_events refreshed (INCREMENTAL: 1 group(s) changed).
+
+# deleted rows cannot be merged at query time: the sources are read until the next refresh
+statement ok
+DELETE FROM pa.main.events WHERE uuid = 'e4';
+
+query II
+SELECT usable, not_usable_reason ILIKE '%changed since its last refresh%' FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+false	true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	3
+i2	0
+i3	0
+
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION identity_events INCREMENTAL;
+----
+Materialization identity_events refreshed (INCREMENTAL: 1 group(s) changed).
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	3
+i2	0
+i3	0
+
+query I
+SELECT * FROM SEMANTIC_VIEW(product_analytics METRICS events.visits);
+----
+3
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# a new group whose session ids are all NULL: a NULL histogram in the insert tail, then in the incremental MERGE
+statement ok
+INSERT INTO pa.main.events VALUES ('e7', 'd9', 'i3', NULL);
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.distinct_id METRICS events.visits, events.event_count) ORDER BY 1;
+----
+d1	2	3
+d2	1	1
+d3	1	1
+d9	0	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits) ORDER BY 1;
+----
+i1	3
+i2	0
+i3	0
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION identity_events INCREMENTAL;
+----
+Materialization identity_events refreshed (INCREMENTAL: 1 group(s) changed).
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS events.distinct_id METRICS events.visits, events.event_count) ORDER BY 1;
+----
+d1	2	3
+d2	1	1
+d3	1	1
+d9	0	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.visits)');
+----
+true

@@ -27,6 +27,10 @@ string SemanticAggregateKindToString(SemanticAggregateKind kind) {
 		return "ARG_MIN";
 	case SemanticAggregateKind::MAX_BY:
 		return "ARG_MAX";
+	case SemanticAggregateKind::HISTOGRAM:
+		return "HISTOGRAM";
+	case SemanticAggregateKind::COUNT_DISTINCT:
+		return "COUNT_DISTINCT";
 	default:
 		return "OPAQUE";
 	}
@@ -60,6 +64,11 @@ static string AggregateName(const FunctionExpression &function) {
 
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type) {
 	auto &function = expr.Cast<FunctionExpression>();
+	auto ordered = function.OrderBy() && !function.OrderBy()->orders.empty();
+	if (function.Distinct() && !function.ExportState() && !ordered && ArgumentCount(function) == 1 &&
+	    AggregateName(function) == "count") {
+		return SemanticAggregateKind::COUNT_DISTINCT;
+	}
 	if (function.Distinct() || function.ExportState() || (function.OrderBy() && !function.OrderBy()->orders.empty())) {
 		return SemanticAggregateKind::OPAQUE;
 	}
@@ -89,6 +98,9 @@ SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, co
 		// sum / count reproduces the average of numbers (DOUBLE); averages of other types are stored as is
 		return SemanticAggregateKind::AVG;
 	}
+	if (name == "histogram") {
+		return SemanticAggregateKind::HISTOGRAM;
+	}
 	if (name == "min") {
 		return SemanticAggregateKind::MIN;
 	}
@@ -112,6 +124,9 @@ vector<string> SemanticMaterializedAtom::StateColumns() const {
 	case SemanticAggregateKind::MIN_BY:
 	case SemanticAggregateKind::MAX_BY:
 		return {prefix + "_val", prefix + "_key"};
+	case SemanticAggregateKind::HISTOGRAM:
+	case SemanticAggregateKind::COUNT_DISTINCT:
+		return {prefix + "_map"};
 	default:
 		return {prefix + "_val"};
 	}
@@ -151,6 +166,12 @@ vector<unique_ptr<ParsedExpression>> SemanticStateExpressions(const SemanticMate
 		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, Argument(compiled, 0).Copy()));
 		key->Cast<FunctionExpression>().FilterMutable() = AndAll(std::move(conditions));
 		result.push_back(std::move(key));
+		break;
+	}
+	case SemanticAggregateKind::HISTOGRAM:
+	case SemanticAggregateKind::COUNT_DISTINCT: {
+		// histogram(x) FILTER (f): count(DISTINCT x) is the number of its keys
+		result.push_back(over_argument("histogram"));
 		break;
 	}
 	default:
@@ -203,6 +224,17 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 		children.push_back(column("_val"));
 		children.push_back(column("_key"));
 		result = Call(GetArgFunctions(atom.kind).aggregate, std::move(children));
+		break;
+	}
+	case SemanticAggregateKind::HISTOGRAM:
+		result = Call("__sv_histogram_merge", column("_map"));
+		break;
+	case SemanticAggregateKind::COUNT_DISTINCT: {
+		// no keys (or no states) is 0 distinct values
+		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE);
+		coalesce->GetChildrenMutable().push_back(Call("__sv_histogram_distinct", column("_map")));
+		coalesce->GetChildrenMutable().push_back(ConstantExpression::FromValue(Value::BIGINT(0)));
+		result = std::move(coalesce);
 		break;
 	}
 	default:
@@ -329,6 +361,15 @@ SemanticAggregateMaintenance PlanSemanticAggregateMaintenance(const SemanticMate
 		plan.recompute = SemanticRecompute::DELETIONS;
 		break;
 	}
+	case SemanticAggregateKind::HISTOGRAM:
+	case SemanticAggregateKind::COUNT_DISTINCT:
+		plan.delta.push_back("__sv_histogram_merge(CASE WHEN __sv_sign > 0 THEN " + columns[0] + " END) AS " +
+		                     columns[0]);
+		plan.updates.push_back(columns[0] + " = __sv_histogram_add(__sv_m." + columns[0] + ", __sv_d." + columns[0] +
+		                       ")");
+		plan.inserts.push_back("__sv_d." + columns[0]);
+		plan.recompute = SemanticRecompute::DELETIONS;
+		break;
 	case SemanticAggregateKind::OPAQUE:
 		plan.inserts.push_back("CAST(NULL AS " + atom.type.ToString() + ")");
 		plan.recompute = SemanticRecompute::ALWAYS;
