@@ -317,7 +317,9 @@ d2	2026-01-03	2
 # another instance, holding the previous definition in memory, after this one replaced it. Emulated: view w stands
 # for v in the instance replacing the materialization (stored in schema s2); its metadata row is then given to v, and
 # the previous tables of v (in schema s1) dropped. The other instance then reads read-only storage, like query
-# sessions.
+# sessions. sqllogictest runs one instance, and a DuckLake whose metadata is a DuckDB file cannot be opened by two
+# processes, so this rewrites the metadata row directly: it follows the layout of __sv_materializations (keyed by
+# view and name).
 #
 query I
 ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake.s1

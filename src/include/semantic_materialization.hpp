@@ -136,16 +136,20 @@ struct SemanticMaterializationState {
 	//! Outcome of the last refresh
 	string last_refresh;
 	string last_refresh_detail;
-	//! What the last ADD [OR REPLACE] MATERIALIZATION of this instance did: ADDED, UNCHANGED or REPLACED (empty: none
-	//! since the view was created)
+	//! What the last ADD [OR REPLACE] MATERIALIZATION of this instance did (see SemanticMaterializationChange; empty:
+	//! none since the view was created)
 	string last_change;
 };
 
-//! A materialization of a semantic view: its definition, analyzed against the model (immutable), and its state
+//! A materialization of a semantic view: its definition, analyzed against the model (immutable), and its state. Its
+//! definition is what its tables hold (`fingerprint`, `storage_catalog`, `storage_schema`: see
+//! AdoptMaterializationStates) and its settings, only recorded (see SameSettings).
 class SemanticMaterialization {
 public:
 	string name;
 	SemanticRefreshMode refresh_mode;
+	//! WAREHOUSE (accepted for compatibility, unused)
+	string warehouse;
 	//! The grain: the materialization's dimensions (resolved) and the query spec it materializes (dims + metrics)
 	SemanticQuerySpec spec;
 	idx_t dimension_count;
@@ -169,15 +173,37 @@ public:
 
 	//! The fully qualified physical table of block `block`
 	string TableName(idx_t block) const;
+	//! Whether `other` has the same settings: what its definition records besides what its tables hold (refresh mode,
+	//! warehouse, dimension and aggregate names, compared case-insensitively)
+	bool SameSettings(const SemanticMaterialization &other) const;
 };
 
 //! Analyzes the materializations of a model's definition (called while building the model)
 void PlanSemanticMaterializations(ClientContext &context, SemanticModel &model);
+//! The materialization of `model` named `name` (case-insensitive), or null
+shared_ptr<SemanticMaterialization> FindMaterialization(const SemanticModel &model, const string &name);
 
-//! Reuses the state of the materializations `previous` already had (same name and definition), so that ALTERs keep them
+//! Reuses the state of the materializations `previous` already had (same name, same stored rows: fingerprint and
+//! storage), so that ALTERs keep their tables
 void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previous);
-//! Whether two materializations are stored in the same tables
-bool SameMaterializationStorage(const SemanticMaterialization &a, const SemanticMaterialization &b);
+
+//! What a new definition of a materialization does to it
+enum class SemanticMaterializationChange : uint8_t {
+	//! not defined before: built
+	ADDED,
+	//! the same stored rows and settings: kept as it is
+	UNCHANGED,
+	//! the same stored rows with other settings: its definition is recorded, its tables kept
+	REDEFINED,
+	//! other stored rows: built, and the previous tables dropped
+	REBUILT
+};
+//! ADDED, UNCHANGED or REPLACED (REDEFINED and REBUILT)
+string SemanticMaterializationChangeToString(SemanticMaterializationChange change);
+//! The change from `previous` (the materialization of the same name before, if any) to `next`, after
+//! AdoptMaterializationStates
+SemanticMaterializationChange ClassifyMaterializationChange(optional_ptr<const SemanticMaterialization> previous,
+                                                            const SemanticMaterialization &next);
 
 //! A materialization stored for a semantic view, as recorded in its database's metadata
 struct SemanticStoredMaterialization {
@@ -194,17 +220,24 @@ struct SemanticStoredMaterialization {
 //! tables are dropped once the view is created).
 vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientContext &context, SemanticModel &model,
                                                                       optional_ptr<const SemanticModel> existing);
-//! Stages storage changes before publishing a DDL registry transition: drops the tables of the materializations of
-//! `before` that `after` does not keep, and of `obsolete`, builds `added`, and records the definition of `redefined`
-//! (kept tables). The placeholder is changed after all storage operations have succeeded, and before their
-//! transactions commit. Each database's changes commit in their own transaction, those of the databases where
-//! materializations are built first: a failure between two commits leaves the previous tables in place.
-void ApplySemanticMaterializationChange(ClientContext &context, const shared_ptr<SemanticModel> &before,
-                                        const shared_ptr<SemanticModel> &after,
-                                        const vector<shared_ptr<SemanticMaterialization>> &added,
-                                        const vector<shared_ptr<SemanticMaterialization>> &redefined,
-                                        const vector<SemanticStoredMaterialization> &obsolete,
-                                        const std::function<void()> &placeholder);
+//! Storage changes of a DDL registry transition from `before` to `after` (null: none), staged before it is
+//! published: the placeholder is changed after all storage operations have succeeded, and before their transactions
+//! commit. Each database's changes commit in their own transaction, those of the databases where materializations are
+//! built first: a failure between two commits leaves the previous tables in place. In-flight refreshes of states
+//! `after` does not share are retired.
+//!
+//! CREATE: the materializations of `after` were restored from the stored records (RestoreSemanticMaterializations),
+//! which are the truth: only `obsolete` is dropped. Nothing else is written, so that read-only storage can be
+//! reattached, also after another instance replaced a materialization of the previous definition.
+void ApplyRestoredMaterializations(ClientContext &context, const shared_ptr<SemanticModel> &before,
+                                   const shared_ptr<SemanticModel> &after,
+                                   const vector<SemanticStoredMaterialization> &obsolete,
+                                   const std::function<void()> &placeholder);
+//! ALTER and DROP: `after` is `before` edited (null: dropped). Drops the materializations whose state it does not
+//! share, builds the added and rebuilt ones, records the definition of the redefined ones (see
+//! ClassifyMaterializationChange) and follows a rename.
+void ApplyEditedMaterializations(ClientContext &context, const shared_ptr<SemanticModel> &before,
+                                 const shared_ptr<SemanticModel> &after, const std::function<void()> &placeholder);
 
 //! Brings a materialization up to date; returns a description of what was done
 string RefreshSemanticMaterialization(ClientContext &context, const SemanticModel &model,

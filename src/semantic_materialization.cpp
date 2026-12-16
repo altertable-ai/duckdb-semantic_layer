@@ -61,6 +61,7 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 	auto result = make_shared_ptr<SemanticMaterialization>();
 	result->name = parsed.name;
 	result->refresh_mode = parsed.refresh_mode;
+	result->warehouse = parsed.warehouse;
 	result->spec.transforms = resolved.transforms;
 	// dimensions first: they are the first columns of every block table
 	for (auto kind : {SemanticMemberKind::DIMENSION, SemanticMemberKind::METRIC}) {
@@ -225,6 +226,15 @@ void PlanSemanticMaterializations(ClientContext &context, SemanticModel &model) 
 	}
 }
 
+shared_ptr<SemanticMaterialization> FindMaterialization(const SemanticModel &model, const string &name) {
+	for (auto &materialization : model.materializations) {
+		if (StringUtil::CIEquals(materialization->name, name)) {
+			return materialization;
+		}
+	}
+	return nullptr;
+}
+
 void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previous) {
 	for (auto &materialization : model.materializations) {
 		for (auto &old : previous.materializations) {
@@ -238,14 +248,40 @@ void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previ
 	}
 }
 
-bool SameMaterializationStorage(const SemanticMaterialization &a, const SemanticMaterialization &b) {
-	if (a.state == b.state) {
-		return true;
+static bool SameNames(const vector<string> &a, const vector<string> &b) {
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const string &x, const string &y) {
+		       return StringUtil::CIEquals(x, y);
+	       });
+}
+
+bool SemanticMaterialization::SameSettings(const SemanticMaterialization &other) const {
+	return refresh_mode == other.refresh_mode && StringUtil::CIEquals(warehouse, other.warehouse) &&
+	       SameNames(dimension_names, other.dimension_names) && SameNames(metric_names, other.metric_names);
+}
+
+string SemanticMaterializationChangeToString(SemanticMaterializationChange change) {
+	switch (change) {
+	case SemanticMaterializationChange::ADDED:
+		return "ADDED";
+	case SemanticMaterializationChange::UNCHANGED:
+		return "UNCHANGED";
+	case SemanticMaterializationChange::REDEFINED:
+	case SemanticMaterializationChange::REBUILT:
+		return "REPLACED";
 	}
-	lock_guard<mutex> guard_a(a.state->lock);
-	lock_guard<mutex> guard_b(b.state->lock);
-	return !a.state->tables.empty() && StringUtil::CIEquals(a.state->catalog, b.state->catalog) &&
-	       StringUtil::CIEquals(a.state->schema, b.state->schema) && a.state->tables == b.state->tables;
+	throw InternalException("unknown SemanticMaterializationChange");
+}
+
+SemanticMaterializationChange ClassifyMaterializationChange(optional_ptr<const SemanticMaterialization> previous,
+                                                            const SemanticMaterialization &next) {
+	if (!previous) {
+		return SemanticMaterializationChange::ADDED;
+	}
+	if (previous->state != next.state) {
+		return SemanticMaterializationChange::REBUILT;
+	}
+	return previous->SameSettings(next) ? SemanticMaterializationChange::UNCHANGED
+	                                    : SemanticMaterializationChange::REDEFINED;
 }
 
 //===--------------------------------------------------------------------===//
