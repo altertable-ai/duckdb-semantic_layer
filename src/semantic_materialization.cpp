@@ -121,6 +121,9 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		}
 		result->blocks.push_back(std::move(block));
 	}
+	for (idx_t b = 0; b < result->blocks.size(); b++) {
+		result->blocks[b].time_buckets = SemanticStoredTimeBuckets(model, *result, b);
+	}
 	// incremental maintenance: every block must read plain many-to-one joins of DuckLake tables, row by row
 	result->incremental = result->incremental_reason.empty();
 	auto unsupported = [&](const string &reason) {

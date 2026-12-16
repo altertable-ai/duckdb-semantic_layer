@@ -40,10 +40,9 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 //! which must give the aggregate over no rows: 0 for a count). Null when that value is not known (an opaque aggregate
 //! that is neither a count nor NULL over no rows).
 unique_ptr<ParsedExpression> SemanticGroupValueExpression(const SemanticMaterializedAtom &atom, const string &alias);
-//! The stored dimension the build of block `b` clusters its rows by, so that a filter on it (a range read, see
-//! semantic_time_buckets.hpp) skips the files and row groups outside its values: the first stored time bucket in UTC,
-//! else the first in another zone; invalid without one
-optional_idx SemanticSortDimension(const SemanticModel &model, const SemanticMaterialization &materialization, idx_t b);
+//! The stored dimensions of block `b` that are time buckets (SemanticMaterializedBlock::time_buckets)
+vector<SemanticTimeBucket> SemanticStoredTimeBuckets(const SemanticModel &model,
+                                                     const SemanticMaterialization &materialization, idx_t b);
 //! One current classification of every logical source read by a materialization.
 struct SemanticMaterializationSources {
 	SemanticMaterializationSources(ClientContext &context, const SemanticModel &model,

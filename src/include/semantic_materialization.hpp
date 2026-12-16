@@ -21,13 +21,13 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_query_compiler.hpp"
+#include "semantic_time_buckets.hpp"
 #include "semantic_time_zone.hpp"
 
 namespace duckdb {
 
 class SemanticModel;
 class SemanticMaterialization;
-struct SemanticTimeRange;
 
 //! How the state of an aggregate is stored, rolled up to a coarser grain and maintained
 enum class SemanticAggregateKind : uint8_t {
@@ -81,6 +81,9 @@ struct SemanticMaterializedBlock {
 	set<idx_t> nested_tables;
 	vector<SemanticChildDependency> children;
 	bool dependencies_complete = true;
+	//! Its stored dimensions that are time buckets (SemanticTimeBucket), in dimension order: its builds cluster its
+	//! rows by one, and reads serve range filters and coarser buckets from them
+	vector<SemanticTimeBucket> time_buckets;
 
 	SemanticMaterializedBlock() = default;
 	SemanticMaterializedBlock(const SemanticMaterializedBlock &) = delete;
@@ -93,6 +96,18 @@ struct SemanticMaterializedBlock {
 		auto result = tables;
 		result.insert(nested_tables.begin(), nested_tables.end());
 		return result;
+	}
+
+	//! The stored dimension its builds cluster its rows by, so that a filter on it (a range read, see
+	//! semantic_time_buckets.hpp) skips the files and row groups outside its values: the first stored time bucket in
+	//! UTC, else the first in another zone; invalid without one
+	optional_idx SortDimension() const {
+		for (auto &bucket : time_buckets) {
+			if (bucket.IsUtc()) {
+				return bucket.dimension;
+			}
+		}
+		return time_buckets.empty() ? optional_idx() : optional_idx(time_buckets[0].dimension);
 	}
 };
 
@@ -230,8 +245,10 @@ public:
 private:
 	//! The materialization's status, checked once per query
 	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
-	//! The first read `match` (materialization, block index, its stored dimensions as `block` reads them) finds in a
-	//! stored block of `home` and `using_relationships` whose rows are fresh
+	//! The first read `match` (whether it may derive aggregates, materialization, block index, its stored dimensions as
+	//! `block` reads them) finds in a stored block of `home` and `using_relationships` whose rows are fresh: the reads
+	//! of stored aggregates first (`match` with derive false), then those deriving some (`match` with derive true,
+	//! which only takes reads deriving an aggregate)
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);

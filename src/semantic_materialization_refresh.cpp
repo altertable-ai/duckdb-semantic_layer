@@ -310,13 +310,13 @@ private:
 		    options);
 	}
 
-	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SemanticSortDimension): a
+	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SortDimension): a
 	//! DuckLake table is PARTITIONED BY its year and month and SORTED BY it, which its later inserts and compactions
 	//! keep (the parallel writes of a build mostly do not: its files are ordered once compacted; DuckLake fails to
 	//! write a SORTED BY table without partitions with several threads), a DuckDB table is written in its order
 	void BuildBlock(idx_t b, const SemanticCompileOptions &options) {
 		auto states = States(b, options);
-		auto bucket = SemanticSortDimension(model, materialization, b);
+		auto bucket = materialization.blocks[b].SortDimension();
 		auto info = make_uniq<CreateTableInfo>(MakeQualifiedName(state.catalog, state.schema, state.tables[b]));
 		info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
 		auto column = [&]() -> unique_ptr<ParsedExpression> {

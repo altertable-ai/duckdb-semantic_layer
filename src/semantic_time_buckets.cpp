@@ -45,11 +45,6 @@ string StringConstant(const ParsedExpression &expr) {
 	return value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() ? StringValue::Get(value) : string();
 }
 
-//! The finer the unit, the lower
-idx_t UnitRank(const string &unit) {
-	return unit == "minute" ? 0 : unit == "hour" ? 1 : 2;
-}
-
 //! Whether `expr` is a constant: it reads no column, member or subquery (a parameter is one)
 bool IsConstant(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
@@ -161,7 +156,7 @@ unique_ptr<ParsedExpression> InZone(const SemanticTimeBucket &bucket, unique_ptr
 //! The bucket of instant `t`: date_trunc(<unit>, timezone(<zone>, t))
 unique_ptr<ParsedExpression> BucketOf(const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> t) {
 	vector<unique_ptr<ParsedExpression>> children;
-	children.push_back(StringLiteral(bucket.unit));
+	children.push_back(StringLiteral(bucket.UnitName()));
 	children.push_back(InZone(bucket, std::move(t)));
 	return Call("date_trunc", std::move(children));
 }
@@ -173,7 +168,7 @@ unique_ptr<ParsedExpression> BucketStart(const SemanticTimeBucket &bucket, uniqu
 
 //! The first instant after bucket `h`
 unique_ptr<ParsedExpression> BucketEnd(const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> h) {
-	return InZone(bucket, Binary("+", std::move(h), UnitInterval(bucket.unit)));
+	return InZone(bucket, Binary("+", std::move(h), UnitInterval(bucket.UnitName())));
 }
 
 //! The bound's value as an instant (as the comparison with the column casts it)
@@ -349,7 +344,54 @@ bool CheckWholeOffsets(ClientContext &context, const string &zone, timestamp_t f
 	}
 }
 
+const char *BucketUnitName(SemanticBucketUnit unit) {
+	switch (unit) {
+	case SemanticBucketUnit::MINUTE:
+		return "minute";
+	case SemanticBucketUnit::HOUR:
+		return "hour";
+	case SemanticBucketUnit::DAY:
+		return "day";
+	}
+	throw InternalException("unknown time bucket unit");
+}
+
+//! The unit date_trunc truncates to, when it is one of a stored bucket
+bool ParseBucketUnit(const string &name, SemanticBucketUnit &unit) {
+	for (auto candidate : {SemanticBucketUnit::MINUTE, SemanticBucketUnit::HOUR, SemanticBucketUnit::DAY}) {
+		if (StringUtil::CIEquals(name, BucketUnitName(candidate))) {
+			unit = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
+
+bool SemanticTimeBucket::IsUtc() const {
+	return StringUtil::CIEquals(zone, "UTC");
+}
+
+bool SemanticTimeBucket::Coarsens() const {
+	return IsUtc() && unit <= SemanticBucketUnit::HOUR;
+}
+
+const char *SemanticTimeBucket::UnitName() const {
+	return BucketUnitName(unit);
+}
+
+int64_t SemanticTimeBucket::UnitSeconds() const {
+	switch (unit) {
+	case SemanticBucketUnit::MINUTE:
+		return Interval::SECS_PER_MINUTE;
+	case SemanticBucketUnit::HOUR:
+		return Interval::SECS_PER_HOUR;
+	case SemanticBucketUnit::DAY:
+		return Interval::SECS_PER_DAY;
+	}
+	throw InternalException("unknown time bucket unit");
+}
 
 unique_ptr<SemanticTimeBucket> RecognizeTimeBucket(const SemanticModel &model, const ParsedExpression &expanded,
                                                    idx_t dimension) {
@@ -357,9 +399,9 @@ unique_ptr<SemanticTimeBucket> RecognizeTimeBucket(const SemanticModel &model, c
 	if (!trunc) {
 		return nullptr;
 	}
-	auto unit = StringUtil::Lower(StringConstant(Argument(*trunc, 0)));
+	SemanticBucketUnit unit;
 	auto zoned = PlainCall(Argument(*trunc, 1), "timezone", 2);
-	if ((unit != "minute" && unit != "hour" && unit != "day") || !zoned) {
+	if (!ParseBucketUnit(StringConstant(Argument(*trunc, 0)), unit) || !zoned) {
 		return nullptr;
 	}
 	auto zone = StringConstant(Argument(*zoned, 0));
@@ -376,22 +418,17 @@ unique_ptr<SemanticTimeBucket> RecognizeTimeBucket(const SemanticModel &model, c
 	auto result = make_uniq<SemanticTimeBucket>();
 	result->dimension = dimension;
 	result->ts = ts.Copy();
-	result->unit = std::move(unit);
+	result->unit = unit;
 	result->zone = std::move(zone);
 	return result;
 }
 
-unique_ptr<SemanticTimeRange> FindTimeRange(const SemanticModel &model,
-                                            const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts,
-                                            const vector<unique_ptr<SemanticTimeBucket>> &buckets) {
-	vector<const SemanticTimeBucket *> ordered;
-	for (auto &bucket : buckets) {
-		ordered.push_back(bucket.get());
-	}
+unique_ptr<SemanticTimeRange> FindTimeRange(const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts,
+                                            const vector<const SemanticTimeBucket *> &buckets) {
 	// the finest bucket of a column first: its partial buckets at the edges have the fewest rows
-	std::stable_sort(ordered.begin(), ordered.end(), [](const SemanticTimeBucket *a, const SemanticTimeBucket *b) {
-		return UnitRank(a->unit) < UnitRank(b->unit);
-	});
+	auto ordered = buckets;
+	std::stable_sort(ordered.begin(), ordered.end(),
+	                 [](const SemanticTimeBucket *a, const SemanticTimeBucket *b) { return a->unit < b->unit; });
 	vector<const ParsedExpression *> tried;
 	for (auto *bucket : ordered) {
 		if (std::any_of(tried.begin(), tried.end(),
@@ -466,14 +503,15 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 	// the same bounds on the bucket column itself, compared with constants, so that they are pushed into its scan:
 	// h >= timezone('UTC', C1) and h + 1 <unit> <= timezone('UTC', C2). The bucket is a UTC one: only those answer
 	// range filters
-	D_ASSERT(StringUtil::CIEquals(bucket.zone, "UTC"));
+	D_ASSERT(bucket.IsUtc());
 	if (range.lower) {
 		conditions.push_back(Compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, bucket_value->Copy(),
 		                             InZone(bucket, WholeBucketsStart(range))));
 	}
 	if (range.upper) {
-		conditions.push_back(Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(bucket_value),
-		                             Binary("-", InZone(bucket, WholeBucketsEnd(range)), UnitInterval(bucket.unit))));
+		conditions.push_back(
+		    Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(bucket_value),
+		            Binary("-", InZone(bucket, WholeBucketsEnd(range)), UnitInterval(bucket.UnitName()))));
 	}
 	return AndAll(std::move(conditions));
 }
@@ -531,17 +569,19 @@ bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_
 	return result;
 }
 
-void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range, timestamp_t &from,
-                       timestamp_t &to) {
-	from = StartOfYear(1970);
-	to = StartOfYear(2100);
+SemanticInstantRange SemanticInstantRange::Unbounded() {
+	return {StartOfYear(1970), StartOfYear(2100)};
+}
+
+SemanticInstantRange EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRange> range) {
+	auto result = SemanticInstantRange::Unbounded();
 	if (!range) {
-		return;
+		return result;
 	}
 	timestamp_t lower, upper;
 	try {
-		lower = range->lower ? EvaluateInstant(context, *range->lower->value, from) : from;
-		upper = range->upper ? EvaluateInstant(context, *range->upper->value, to) : to;
+		lower = range->lower ? EvaluateInstant(context, *range->lower->value, result.from) : result.from;
+		upper = range->upper ? EvaluateInstant(context, *range->upper->value, result.to) : result.to;
 	} catch (std::bad_alloc &) {
 		throw;
 	} catch (std::exception &ex) {
@@ -549,27 +589,27 @@ void EvaluateTimeRange(ClientContext &context, optional_ptr<const SemanticTimeRa
 			throw;
 		}
 		// a bound that cannot be evaluated when planning (a parameter): the defaults
-		return;
+		return result;
 	}
 	// a single bound outside the defaults: from (to) that bound
-	from = range->lower ? lower : MinValue(from, upper);
-	to = range->upper ? upper : MaxValue(to, lower);
+	result.from = range->lower ? lower : MinValue(result.from, upper);
+	result.to = range->upper ? upper : MaxValue(result.to, lower);
+	return result;
 }
 
-unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const SemanticModel &model,
-                                           const ParsedExpression &expanded, const SemanticTimeBucket &bucket,
-                                           unique_ptr<ParsedExpression> bucket_value, timestamp_t from,
-                                           timestamp_t to) {
-	// coarsened only from UTC buckets of a minute or an hour, in the gregorian calendar (another one would read the
-	// start of a bucket, timezone('UTC', h), as a date of its own)
+unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedExpression &expanded,
+                                           const SemanticTimeBucket &bucket, unique_ptr<ParsedExpression> bucket_value,
+                                           const SemanticInstantRange &instants) {
+	D_ASSERT(bucket.Coarsens());
+	// in the gregorian calendar only: another one would read the start of a bucket, timezone('UTC', h), as a date of
+	// its own
 	auto calendar = GetSessionTimeSetting(context).calendar;
-	if (!StringUtil::CIEquals(bucket.zone, "UTC") || UnitRank(bucket.unit) > UnitRank("hour") ||
-	    !(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
+	if (!(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
 		return nullptr;
 	}
 	string zone;
 	if (!IsCoarseBucket(expanded, *bucket.ts, zone) ||
-	    !SemanticWholeOffsets(context, zone, from, to, bucket.unit == "minute" ? 60 : 3600)) {
+	    !SemanticWholeOffsets(context, zone, instants.from, instants.to, bucket.UnitSeconds())) {
 		return nullptr;
 	}
 	return Substitute(expanded, *bucket.ts, *BucketStart(bucket, std::move(bucket_value)));
