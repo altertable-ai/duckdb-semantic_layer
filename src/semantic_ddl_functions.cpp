@@ -70,7 +70,7 @@ struct SemanticCreateData : public SemanticDDLData {
 			    if (previous) {
 				    AdoptMaterializationStates(*model, *previous);
 			    }
-			    ApplySemanticMaterializationChange(context, previous, model, {}, obsolete, [&] {
+			    ApplySemanticMaterializationChange(context, previous, model, {}, {}, obsolete, [&] {
 				    ApplySemanticViewChange(context, SemanticQualifiedName(), model.get());
 			    });
 		    })) {
@@ -112,7 +112,7 @@ struct SemanticDropData : public SemanticDDLData {
 	string Execute(ClientContext &context) const override {
 		bool dropped_placeholder = false;
 		auto dropped = state->registry.Drop(name, [&](shared_ptr<SemanticModel> previous) {
-			ApplySemanticMaterializationChange(context, previous, nullptr, {}, {}, [&] {
+			ApplySemanticMaterializationChange(context, previous, nullptr, {}, {}, {}, [&] {
 				dropped_placeholder = ApplySemanticViewChange(context, name, nullptr);
 			});
 		});
@@ -149,6 +149,11 @@ struct SemanticAlterData : public SemanticDDLData {
 	shared_ptr<SemanticModel> model;
 	//! Materializations the altered view adds (built before it replaces the view)
 	vector<shared_ptr<SemanticMaterialization>> added;
+	//! Materializations whose stored definition is replaced while their stored rows are kept (ADD OR REPLACE)
+	vector<shared_ptr<SemanticMaterialization>> redefined;
+	//! The materialization an ADD statement defined, and what the statement did to it (SHOW's last_change)
+	shared_ptr<SemanticMaterializationState> changed_state;
+	string change;
 	string message = "Statement executed successfully.";
 
 	string Execute(ClientContext &context) const override {
@@ -159,11 +164,15 @@ struct SemanticAlterData : public SemanticDDLData {
 			throw CatalogException("Semantic view with name \"%s\" does not exist!", name.name);
 		}
 		if (!state->registry.Replace(*existing, model, [&] {
-			    ApplySemanticMaterializationChange(context, existing, model, added, {}, [&] {
+			    ApplySemanticMaterializationChange(context, existing, model, added, redefined, {}, [&] {
 				    ApplySemanticViewChange(context, existing->Name(), model.get());
 			    });
 		    })) {
 			throw CatalogException("Semantic view \"%s\" was dropped or altered by a concurrent statement", name.name);
+		}
+		if (changed_state) {
+			lock_guard<mutex> guard(changed_state->lock);
+			changed_state->last_change = change;
 		}
 		return message;
 	}
@@ -239,28 +248,93 @@ static idx_t FindMaterialization(const ParsedSemanticView &definition, const str
 	return DConstants::INVALID_INDEX;
 }
 
+static shared_ptr<SemanticMaterialization> FindMaterialization(const SemanticModel &model, const string &name) {
+	for (auto &materialization : model.materializations) {
+		if (StringUtil::CIEquals(materialization->name, name)) {
+			return materialization;
+		}
+	}
+	return nullptr;
+}
+
+static bool SameNames(const vector<string> &a, const vector<string> &b) {
+	if (a.size() != b.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < a.size(); i++) {
+		if (!StringUtil::CIEquals(a[i], b[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether two materializations storing the same rows (same state) have the same definition otherwise: what is
+//! recorded besides what their tables hold
+static bool SameRecordedDefinition(const SemanticMaterialization &a, const SemanticMaterialization &b,
+                                   const ParsedSemanticMaterialization &parsed_a,
+                                   const ParsedSemanticMaterialization &parsed_b) {
+	return a.refresh_mode == b.refresh_mode && SameNames(a.dimension_names, b.dimension_names) &&
+	       SameNames(a.metric_names, b.metric_names) && StringUtil::CIEquals(parsed_a.warehouse, parsed_b.warehouse);
+}
+
+static const ParsedSemanticMaterialization &ParsedMaterialization(const SemanticModel &model, const string &name) {
+	return model.definition->materializations[FindMaterialization(*model.definition, name)];
+}
+
+//! ADD [OR REPLACE] MATERIALIZATION [IF NOT EXISTS]. OR REPLACE compares the new definition with the current one as
+//! planned (not as written): the same stored rows (fingerprint and storage, see AdoptMaterializationStates) and the
+//! same recorded settings leave it unchanged; the same stored rows with other settings replace its recorded definition
+//! and keep its tables; other stored rows build the new definition and drop the old tables, atomically.
 static unique_ptr<FunctionData> SemanticAddMaterializationBind(ClientContext &context, TableFunctionBindInput &input,
                                                                vector<LogicalType> &return_types,
                                                                vector<Identifier> &names) {
 	auto payload = SemanticLowering::Decode<ParsedSemanticMaterializationPayload>(input.inputs[4]);
 	auto materialization = &payload->materialization;
-	auto if_not_exists = BooleanValue::Get(input.inputs[5]);
-	bool skipped = false;
+	auto name = materialization->name;
+	auto on_conflict = EnumUtil::FromString<OnCreateConflict>(StringArgument(input, 5));
+	bool found = false;
 	auto result = SemanticAlterBind(context, input, return_types, names, [&](ParsedSemanticView &definition) {
-		if (FindMaterialization(definition, materialization->name) != DConstants::INVALID_INDEX) {
-			if (!if_not_exists) {
-				throw CatalogException("Materialization \"%s\" already exists in semantic view \"%s\"",
-				                       materialization->name, definition.name.name);
-			}
-			skipped = true;
+		auto index = FindMaterialization(definition, name);
+		if (index == DConstants::INVALID_INDEX) {
+			definition.materializations.push_back(std::move(*materialization));
 			return;
 		}
-		definition.materializations.push_back(std::move(*materialization));
+		found = true;
+		if (on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
+			throw CatalogException("Materialization \"%s\" already exists in semantic view \"%s\"", name,
+			                       definition.name.name);
+		}
+		if (on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			definition.materializations[index] = std::move(*materialization);
+		}
 	});
 	auto &data = result->Cast<SemanticAlterData>();
-	if (data.existing) {
-		data.message =
-		    skipped ? "Materialization already exists, statement succeeded." : "Materialization successfully added.";
+	if (!data.existing) {
+		return result;
+	}
+	if (found && on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+		data.message = "Materialization already exists, statement succeeded.";
+		return result;
+	}
+	auto added = FindMaterialization(*data.model, name);
+	auto previous = found ? FindMaterialization(*data.existing, name) : nullptr;
+	data.changed_state = added->state;
+	if (!previous) {
+		data.change = "ADDED";
+		data.message = "Materialization successfully added.";
+	} else if (previous->state != added->state) {
+		// other stored rows: built (it is one of `added`), and the previous tables dropped
+		data.change = "REPLACED";
+		data.message = "Materialization successfully replaced and rebuilt.";
+	} else if (SameRecordedDefinition(*previous, *added, ParsedMaterialization(*data.existing, name),
+	                                  ParsedMaterialization(*data.model, name))) {
+		data.change = "UNCHANGED";
+		data.message = "Materialization unchanged, statement succeeded.";
+	} else {
+		data.change = "REPLACED";
+		data.redefined.push_back(added);
+		data.message = "Materialization successfully replaced, its stored rows kept.";
 	}
 	return result;
 }
@@ -355,7 +429,7 @@ void RegisterSemanticDDLFunctions(ExtensionLoader &loader, shared_ptr<SemanticVi
 	    SemanticDDLScan, SemanticSetMaxStalenessBind, SemanticDDLInit, state));
 	loader.RegisterFunction(
 	    SemanticViewsTableFunction(SEMANTIC_VIEW_ADD_MATERIALIZATION_FUNCTION,
-	                               name_and({LogicalType::BOOLEAN, LogicalType::BLOB, LogicalType::BOOLEAN}),
+	                               name_and({LogicalType::BOOLEAN, LogicalType::BLOB, LogicalType::VARCHAR}),
 	                               SemanticDDLScan, SemanticAddMaterializationBind, SemanticDDLInit, state));
 	loader.RegisterFunction(
 	    SemanticViewsTableFunction(SEMANTIC_VIEW_DROP_MATERIALIZATION_FUNCTION,

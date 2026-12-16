@@ -1,0 +1,367 @@
+# name: test/sql/semantic_layer/materializations_add_or_replace.test
+# description: ADD OR REPLACE MATERIALIZATION over DuckDB tables: an unchanged definition (as planned, not as written) keeps the stored tables, a changed one replaces them atomically, and the recorded definition survives restarts
+# group: [semantic_layer]
+
+require semantic_layer
+
+require icu
+
+load {TEST_DIR}/materializations_add_or_replace.db
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH '{TEST_DIR}/materializations_add_or_replace_other.db' AS other;
+
+statement ok
+CREATE TABLE events (id INTEGER, ts TIMESTAMPTZ, who VARCHAR, amount INTEGER, label VARCHAR);
+
+statement ok
+INSERT INTO events VALUES
+  (1, '2026-01-01 23:30:00+00', 'a', 10, 'x'),
+  (2, '2026-01-02 10:00:00+00', 'b', 20, 'y'),
+  (3, '2026-01-02 11:00:00+00', 'a', 30, 'z');
+
+statement ok
+CREATE SEMANTIC VIEW v TABLES (events AS events PRIMARY KEY (id))
+  DIMENSIONS (events.who AS who, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*), events.total AS sum(amount))
+  MAX_STALENESS = 3600;
+
+# not stored: added
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_at;
+----
+Materialization successfully added.
+
+statement ok
+CREATE TABLE saved AS SELECT tables FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+
+query II
+SELECT last_change, last_refresh_detail FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+ADDED	initial build
+
+#
+# the same definition, re-applied after the view is re-created: nothing is built, the stored tables are kept
+#
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS events PRIMARY KEY (id))
+  DIMENSIONS (events.who AS who, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*), events.total AS sum(amount))
+  MAX_STALENESS = 3600;
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_at;
+----
+Materialization unchanged, statement succeeded.
+
+query IIII
+SELECT tables = (FROM saved), last_change, last_refresh_detail, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	UNCHANGED	initial build	true
+
+statement ok
+SET VARIABLE m_table = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN v));
+
+query I
+SELECT count(*) FROM query_table(getvariable('m_table'));
+----
+2
+
+# whitespace, case and identifier quoting do not change the definition
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m
+  AS   DIMENSIONS EVENTS.WHO
+       METRICS Events.Event_Count ,  MIN( events."ts" ) AS "First_At";
+----
+Materialization unchanged, statement succeeded.
+
+query I
+SELECT tables = (FROM saved) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true
+
+#
+# the same stored rows with other recorded settings: the definition is replaced, the stored tables kept
+#
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m REFRESH_MODE = FULL AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_seen;
+----
+Materialization successfully replaced, its stored rows kept.
+
+query IIIII
+SELECT tables = (FROM saved), refresh_mode, metrics, last_change, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	FULL	[events.event_count, first_seen]	REPLACED	true
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS min(events.ts) AS first_seen)');
+----
+true
+
+# the replaced definition is recorded: a restarted instance re-creating the view reattaches it as it is
+restart
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH '{TEST_DIR}/materializations_add_or_replace_other.db' AS other;
+
+statement ok
+CREATE SEMANTIC VIEW v TABLES (events AS events PRIMARY KEY (id))
+  DIMENSIONS (events.who AS who, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*), events.total AS sum(amount))
+  MAX_STALENESS = 3600;
+
+query IIIII
+SELECT tables = (FROM saved), refresh_mode, metrics, last_change IS NULL, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	FULL	[events.event_count, first_seen]	true	true
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m REFRESH_MODE = FULL AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_seen;
+----
+Materialization unchanged, statement succeeded.
+
+query II
+SELECT tables = (FROM saved), last_change FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	UNCHANGED
+
+# omitting REFRESH_MODE is a change back to AUTO
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_seen;
+----
+Materialization successfully replaced, its stored rows kept.
+
+query II
+SELECT tables = (FROM saved), refresh_mode FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	AUTO
+
+#
+# other stored rows: the new definition is built and the previous tables dropped
+#
+
+# an aggregate added
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_seen, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query IIII
+SELECT tables = (FROM saved), metrics, last_change, last_refresh_detail FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	[events.event_count, first_seen, events.total]	REPLACED	initial build
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '__semantic_materializations' AND table_name LIKE 'v__m__%';
+----
+1
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS events.total)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS events.total) ORDER BY 1;
+----
+a	40
+b	20
+
+statement ok
+DELETE FROM saved;
+
+statement ok
+INSERT INTO saved SELECT tables FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+
+# an aggregate removed: it is read from the sources again
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query II
+SELECT tables = (FROM saved), metrics FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	[events.event_count, events.total]
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS min(events.ts) AS first_seen)');
+----
+false
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS events.total)');
+----
+true
+
+# a dimension changed (with a time zone: the days are UTC days)
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'UTC' AS DIMENSIONS events.day METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query II
+SELECT dimensions, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+[events.day]	UTC
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.day METRICS events.event_count)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01	1
+2026-01-02	2
+
+# TIME_ZONE changed: rebuilt in the new zone, and read by the sessions in that zone
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'Europe/Paris' AS DIMENSIONS events.day METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.day METRICS events.event_count)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-02	3
+
+statement ok
+SET TimeZone = 'UTC';
+
+# without TIME_ZONE, a zone-dependent definition records the session's: re-applied from another zone, it is replaced
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.day METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.day METRICS events.event_count, events.total;
+----
+Materialization unchanged, statement succeeded.
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.day METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query I
+SELECT time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+Europe/Paris
+
+statement ok
+SET TimeZone = 'UTC';
+
+# IN changed: built in the new database, dropped from the previous one
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN other AS DIMENSIONS events.who METRICS events.event_count, events.total;
+----
+Materialization successfully replaced and rebuilt.
+
+query II
+SELECT database_name = 'other', count(*) FROM duckdb_tables() WHERE schema_name = '__semantic_materializations' AND table_name LIKE 'v__m__%' GROUP BY ALL;
+----
+true	1
+
+query I
+SELECT count(*) FROM other.__semantic_materializations.__sv_materializations;
+----
+1
+
+query I
+SELECT count(*) FROM __semantic_materializations.__sv_materializations;
+----
+0
+
+query I
+SELECT sql ILIKE '%other.__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS events.total)');
+----
+true
+
+statement ok
+DELETE FROM saved;
+
+statement ok
+INSERT INTO saved SELECT tables FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+
+#
+# a replacement that fails to build keeps the previous materialization serving
+#
+statement error
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN other AS DIMENSIONS events.who METRICS events.event_count, sum(CAST(events.label AS INTEGER)) AS bad;
+----
+Could not convert string
+
+query IIII
+SELECT tables = (FROM saved), metrics, last_change, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	[events.event_count, events.total]	REPLACED	true
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = '__semantic_materializations' AND table_name LIKE 'v__m__%';
+----
+1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS events.total) ORDER BY 1;
+----
+a	40
+b	20
+
+# so does a replacement that cannot be planned
+statement error
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.missing METRICS events.event_count;
+----
+missing
+
+query I
+SELECT tables = (FROM saved) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true
+
+#
+# the statement forms
+#
+statement error
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION IF NOT EXISTS m AS DIMENSIONS events.who METRICS events.event_count;
+----
+ADD OR REPLACE MATERIALIZATION cannot be combined with IF NOT EXISTS
+
+statement error
+ALTER SEMANTIC VIEW v ADD MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count;
+----
+Materialization "m" already exists
+
+query I
+ALTER SEMANTIC VIEW v ADD MATERIALIZATION IF NOT EXISTS m AS DIMENSIONS events.who METRICS events.event_count;
+----
+Materialization already exists, statement succeeded.
+
+query I
+SELECT tables = (FROM saved) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true
+
+query I
+ALTER SEMANTIC VIEW IF EXISTS missing ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS events.who METRICS events.event_count;
+----
+Statement executed successfully.

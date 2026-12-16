@@ -136,6 +136,9 @@ struct SemanticMaterializationState {
 	//! Outcome of the last refresh
 	string last_refresh;
 	string last_refresh_detail;
+	//! What the last ADD [OR REPLACE] MATERIALIZATION of this instance did: ADDED, UNCHANGED or REPLACED (empty: none
+	//! since the view was created)
+	string last_change;
 };
 
 //! A materialization of a semantic view: its definition, analyzed against the model (immutable), and its state
@@ -191,11 +194,15 @@ struct SemanticStoredMaterialization {
 //! tables are dropped once the view is created).
 vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientContext &context, SemanticModel &model,
                                                                       optional_ptr<const SemanticModel> existing);
-//! Stages storage changes before publishing a DDL registry transition. The placeholder is changed after all
-//! storage operations have succeeded, and before their transactions commit.
+//! Stages storage changes before publishing a DDL registry transition: drops the tables of the materializations of
+//! `before` that `after` does not keep, and of `obsolete`, builds `added`, and records the definition of `redefined`
+//! (kept tables). The placeholder is changed after all storage operations have succeeded, and before their
+//! transactions commit. Each database's changes commit in their own transaction, those of the databases where
+//! materializations are built first: a failure between two commits leaves the previous tables in place.
 void ApplySemanticMaterializationChange(ClientContext &context, const shared_ptr<SemanticModel> &before,
                                         const shared_ptr<SemanticModel> &after,
                                         const vector<shared_ptr<SemanticMaterialization>> &added,
+                                        const vector<shared_ptr<SemanticMaterialization>> &redefined,
                                         const vector<SemanticStoredMaterialization> &obsolete,
                                         const std::function<void()> &placeholder);
 
