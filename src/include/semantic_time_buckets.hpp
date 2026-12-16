@@ -98,8 +98,8 @@ unique_ptr<ParsedExpression> WholeBucketFilter(const SemanticTimeRange &range,
 //! Whether the buckets of `unit_seconds` of UTC instants have one UTC offset of `zone` (empty: the session's) each, a
 //! whole number of the unit: the offsets at daily steps over [from - 1 day, to + 1 day] (`from` and `to` rounded out to
 //! whole UTC days, up to 2200; false from before 1900, or when one is not known) are whole numbers of the unit, and on
-//! a day the offset changes, it is the same at both ends of each bucket. Checked once per (zone, from, to, unit) on a
-//! side connection set to the zone; false when the check fails (an unknown zone).
+//! a day the offset changes, it is the same at both ends of each bucket. Checked once per (zone, from, to, unit) with
+//! timezone(<zone>, t), changing no setting; false when the check fails (no ICU, an unknown zone).
 bool SemanticWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
                           int64_t unit_seconds);
 

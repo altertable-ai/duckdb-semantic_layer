@@ -852,3 +852,20 @@ RESET semantic_view_materializations;
 
 statement ok
 SET TimeZone = 'UTC';
+
+# the offsets are checked without changing any setting: with a locked configuration too
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+statement ok
+SET lock_configuration = true;
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc(''day'', events."timestamp") AS day METRICS events.event_count)');
+----
+true
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc(''day'', events."timestamp") AS day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2027-01-01'')');
+----
+true

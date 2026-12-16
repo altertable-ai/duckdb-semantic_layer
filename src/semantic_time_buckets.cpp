@@ -6,7 +6,9 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/main/connection.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
@@ -257,40 +259,86 @@ WholeOffsetsCache &GetWholeOffsetsCache() {
 	return cache;
 }
 
-//! Runs the check of SemanticWholeOffsets on a side connection set to `zone`: the offsets of the daily samples are
-//! whole numbers of the unit, and on the days the offset changes, it is the same at both ends of every bucket
+//! The UTC offsets of a zone, in microseconds: timezone(<zone>, t) - t, evaluated in the query's context
+class ZoneOffsets {
+public:
+	ZoneOffsets(ClientContext &context, const string &zone) : context(context) {
+		vector<unique_ptr<Expression>> children;
+		children.push_back(make_uniq<BoundConstantExpression>(Value(zone)));
+		children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0ULL));
+		FunctionBinder binder(context);
+		expression = binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("timezone"), std::move(children));
+	}
+
+	vector<int64_t> Of(const vector<timestamp_t> &instants) {
+		vector<int64_t> result;
+		result.reserve(instants.size());
+		ExpressionExecutor executor(context, *expression);
+		DataChunk input;
+		input.Initialize(context, {LogicalType::TIMESTAMP_TZ});
+		Vector local(expression->GetReturnType());
+		for (idx_t start = 0; start < instants.size(); start += STANDARD_VECTOR_SIZE) {
+			auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, instants.size() - start);
+			input.Reset();
+			auto data = FlatVector::GetDataMutable<timestamp_tz_t>(input.data[0]);
+			for (idx_t i = 0; i < count; i++) {
+				data[i] = timestamp_tz_t(instants[start + i].value);
+			}
+			input.SetCardinality(count);
+			executor.ExecuteExpression(input, local);
+			auto values = local.Values<timestamp_t>();
+			for (idx_t i = 0; i < count; i++) {
+				result.push_back(values[i].GetValue().value - instants[start + i].value);
+			}
+		}
+		return result;
+	}
+
+private:
+	ClientContext &context;
+	unique_ptr<Expression> expression;
+};
+
+//! The check of SemanticWholeOffsets over whole UTC days [from, to]: the offsets of the daily samples are whole
+//! numbers of the unit, and on the days the offset changes, it is the same at both ends of every bucket
 bool CheckWholeOffsets(ClientContext &context, const string &zone, timestamp_t from, timestamp_t to,
                        int64_t unit_seconds) {
-	auto unit_us = unit_seconds * Interval::MICROS_PER_SEC;
-	auto sql = StringUtil::Format(
-	    "WITH samples AS (SELECT t, date_part('timezone', t) AS o, lead(t) OVER (ORDER BY t) AS next_t, "
-	    "lead(date_part('timezone', t)) OVER (ORDER BY t) AS next_o FROM ("
-	    "SELECT unnest(generate_series(to_timestamp(%lld) - INTERVAL 1 day, to_timestamp(%lld) + INTERVAL 1 day, "
-	    "INTERVAL 1 day)) AS t UNION ALL SELECT to_timestamp(%lld) + INTERVAL 1 day)) "
-	    "SELECT coalesce(bool_and(o %% %lld = 0), true) AND NOT EXISTS (SELECT 1 FROM samples, "
-	    "unnest(generate_series(to_timestamp(floor(epoch(t) / %lld) * %lld), next_t, to_microseconds(%lld))) AS g(s) "
-	    "WHERE o <> next_o AND date_part('timezone', s) <> date_part('timezone', s + to_microseconds(%lld))) "
-	    "FROM samples",
-	    Timestamp::GetEpochSeconds(from), Timestamp::GetEpochSeconds(to), Timestamp::GetEpochSeconds(to), unit_seconds,
-	    unit_seconds, unit_seconds, unit_us, unit_us - 1);
+	auto unit = unit_seconds * Interval::MICROS_PER_SEC;
 	try {
-		Connection connection(*context.db);
-		SemanticTimeSetting setting;
-		setting.time_zone = zone;
-		// with lock_configuration, SET fails: the check fails and the buckets are not coarsened
-		ApplyTimeSetting(connection, setting);
-		auto result = connection.Query(sql);
-		if (result->HasError()) {
-			if (EndsQuery(result->GetErrorObject())) {
-				result->ThrowError();
-			}
-			return false;
+		ZoneOffsets offsets(context, zone);
+		vector<timestamp_t> days;
+		for (auto day = from.value - Interval::MICROS_PER_DAY; day <= to.value + Interval::MICROS_PER_DAY;
+		     day += Interval::MICROS_PER_DAY) {
+			days.push_back(timestamp_t(day));
 		}
-		auto value = result->Collection().GetValue(0, 0);
-		return !value.IsNull() && BooleanValue::Get(value);
+		auto daily = offsets.Of(days);
+		for (auto offset : daily) {
+			if (offset % unit != 0) {
+				return false;
+			}
+		}
+		for (idx_t d = 0; d + 1 < days.size(); d++) {
+			if (daily[d] == daily[d + 1]) {
+				continue;
+			}
+			// the first and last instants of every bucket of the day (days start on buckets: units divide them)
+			vector<timestamp_t> ends;
+			for (auto start = days[d].value; start < days[d + 1].value; start += unit) {
+				ends.push_back(timestamp_t(start));
+				ends.push_back(timestamp_t(start + unit - 1));
+			}
+			auto bucket_offsets = offsets.Of(ends);
+			for (idx_t b = 0; b < bucket_offsets.size(); b += 2) {
+				if (bucket_offsets[b] % unit != 0 || bucket_offsets[b] != bucket_offsets[b + 1]) {
+					return false;
+				}
+			}
+		}
+		return true;
 	} catch (std::bad_alloc &) {
 		throw;
 	} catch (std::exception &ex) {
+		// no ICU, an unknown zone: the buckets are not coarsened
 		if (EndsQuery(ErrorData(ex))) {
 			throw;
 		}
