@@ -158,8 +158,8 @@ public:
 	//! What its tables hold (a hash of the queries building them): stored tables with the same fingerprint, at a
 	//! known watermark, can be reattached as they are
 	string fingerprint;
-	//! How its stored values depend on the time setting (its definition's TIME_ZONE, else that of the session that
-	//! defined it), or null when they do not
+	//! How its stored values depend on the time setting (the recorded one, see
+	//! ParsedSemanticMaterialization::recorded_time_zone), or null when they do not
 	unique_ptr<SemanticTimeDependency> time_dependency;
 
 	shared_ptr<SemanticMaterializationState> state;

@@ -14,8 +14,12 @@ static constexpr const char *TIME_ZONE_SETTING = "TimeZone";
 static constexpr const char *CALENDAR_SETTING = "Calendar";
 static constexpr const char *GREGORIAN_CALENDAR = "gregorian";
 
+bool SemanticTimeSetting::IsGregorian() const {
+	return calendar.empty() || StringUtil::CIEquals(calendar, GREGORIAN_CALENDAR);
+}
+
 string SemanticTimeSetting::ToString() const {
-	if (calendar.empty() || StringUtil::CIEquals(calendar, GREGORIAN_CALENDAR)) {
+	if (IsGregorian()) {
 		return time_zone;
 	}
 	return time_zone + " (" + calendar + ")";
@@ -108,7 +112,7 @@ string FindTimeZoneDependency(ClientContext &context, const SelectStatement &sta
 	return finder.reason;
 }
 
-void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting) {
+static void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting) {
 	for (auto &entry :
 	     {std::make_pair(TIME_ZONE_SETTING, setting.time_zone), std::make_pair(CALENDAR_SETTING, setting.calendar)}) {
 		if (entry.second.empty()) {

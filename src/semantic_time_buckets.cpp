@@ -528,8 +528,7 @@ unique_ptr<ParsedExpression> CoarsenBucket(ClientContext &context, const ParsedE
 	D_ASSERT(bucket.Coarsens());
 	// in the gregorian calendar only: another one would read the start of a bucket, timezone('UTC', h), as a date of
 	// its own
-	auto calendar = GetSessionTimeSetting(context).calendar;
-	if (!(calendar.empty() || StringUtil::CIEquals(calendar, "gregorian"))) {
+	if (!GetSessionTimeSetting(context).IsGregorian()) {
 		return nullptr;
 	}
 	string zone;

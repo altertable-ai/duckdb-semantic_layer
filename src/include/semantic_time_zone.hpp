@@ -25,6 +25,8 @@ struct SemanticTimeSetting {
 	bool Empty() const {
 		return time_zone.empty();
 	}
+	//! Whether the calendar is gregorian (or not set)
+	bool IsGregorian() const;
 	//! `Europe/Paris`, or `Asia/Tokyo (japanese)` for a calendar other than gregorian
 	string ToString() const;
 };
@@ -45,11 +47,8 @@ SemanticTimeSetting GetSessionTimeSetting(ClientContext &context);
 //! and the like), or an empty string
 string FindTimeZoneDependency(ClientContext &context, const SelectStatement &statement);
 
-//! Runs SET TimeZone and SET Calendar on `connection` (skipping an empty one), throwing the query's error
-void ApplyTimeSetting(Connection &connection, const SemanticTimeSetting &setting);
-
-//! Sets the TimeZone and Calendar of a connection shared with other work (ApplyTimeSetting) for the scope's lifetime,
-//! then sets back those it had
+//! Sets the TimeZone and Calendar of a connection (skipping an empty one, throwing the query's error) for the scope's
+//! lifetime, then sets back those it had
 class SemanticTimeSettingScope {
 public:
 	SemanticTimeSettingScope(Connection &connection, const SemanticTimeSetting &setting);

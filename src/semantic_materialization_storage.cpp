@@ -459,7 +459,6 @@ vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientCont
 				continue;
 			}
 			ReattachStoredMaterialization(*materialization, record);
-			RecordSemanticTimeSetting(parsed, *materialization);
 			model.definition->materializations.push_back(parsed.Copy());
 			model.materializations.push_back(std::move(materialization));
 		}

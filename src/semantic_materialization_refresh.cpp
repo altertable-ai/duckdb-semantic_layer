@@ -716,8 +716,9 @@ string RefreshSemanticMaterialization(ClientContext &context, const SemanticMode
 		}
 	}
 	Connection connection(*context.db);
+	unique_ptr<SemanticTimeSettingScope> time_setting;
 	if (materialization.time_dependency) {
-		ApplyTimeSetting(connection, materialization.time_dependency->setting);
+		time_setting = make_uniq<SemanticTimeSettingScope>(connection, materialization.time_dependency->setting);
 	}
 	connection.BeginTransaction();
 	auto result = MaterializationRefresh(context, model, materialization, connection).Refresh(mode);
