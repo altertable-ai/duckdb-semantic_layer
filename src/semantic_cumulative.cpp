@@ -173,9 +173,7 @@ unique_ptr<SelectNode> PreAggregate(ClientContext &context, SemanticCumulativePa
 	vector<SemanticMaterializedAtom> states(parts.aggregates.size());
 	for (idx_t k = 0; k < parts.aggregates.size(); k++) {
 		auto &function = parts.aggregates[k]->Cast<FunctionExpression>();
-		// DISTINCT aggregates keep the distinct rows of their arguments, rather than a histogram per anchor
-		states[k].kind =
-		    function.Distinct() ? SemanticAggregateKind::OPAQUE : ClassifySemanticAggregate(function, types[k]);
+		states[k].kind = ClassifySemanticAggregate(function, types[k]);
 		states[k].type = types[k];
 		states[k].prefix = "__sv_s" + to_string(k);
 		auto ordered = function.OrderBy() && !function.OrderBy()->orders.empty();

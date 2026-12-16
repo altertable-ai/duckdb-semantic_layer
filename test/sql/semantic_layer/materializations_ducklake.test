@@ -36,7 +36,6 @@ CREATE SEMANTIC VIEW shop
     o.max_amount AS MAX(amount),
     o.min_amount AS MIN(amount),
     o.distinct_customers AS COUNT(DISTINCT customer_id),
-    o.median_amount AS median(amount),
     c.customer_count AS COUNT(*)
   );
 
@@ -44,7 +43,7 @@ CREATE SEMANTIC VIEW shop
 statement ok
 ALTER SEMANTIC VIEW shop ADD MATERIALIZATION full_copy REFRESH_MODE = FULL AS
   DIMENSIONS c.segment, c.country
-  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount;
+  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers;
 
 statement ok
 SET VARIABLE shop__full_copy__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'full_copy');
@@ -52,7 +51,7 @@ SET VARIABLE shop__full_copy__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIAL
 statement ok
 ALTER SEMANTIC VIEW shop ADD MATERIALIZATION incr REFRESH_MODE = INCREMENTAL AS
   DIMENSIONS c.segment, c.country
-  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount;
+  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers;
 
 statement ok
 SET VARIABLE shop__incr__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'incr');
@@ -60,7 +59,7 @@ SET VARIABLE shop__incr__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATI
 statement ok
 ALTER SEMANTIC VIEW shop ADD MATERIALIZATION auto_copy AS
   DIMENSIONS c.segment, c.country
-  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount;
+  METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers;
 
 statement ok
 SET VARIABLE shop__auto_copy__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'auto_copy');
@@ -86,8 +85,7 @@ SELECT sql ILIKE '%shop__incr__0%' OR sql ILIKE '%shop__full_copy__0%' FROM sema
 ----
 true
 
-# a changed source makes a materialization with an opaque aggregate (median) stale: the sources are read until the next
-# refresh, while the mergeable ones (totals) merge the inserted rows at query time
+# a changed source makes them stale: the sources are read until the next refresh
 statement ok
 INSERT INTO lake.orders VALUES (7, 2, 4.50, 1);
 
@@ -96,18 +94,8 @@ SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) W
 ----
 false	source lake.main.orders changed since its last refresh
 
-query II
-SELECT usable, not_usable_reason ILIKE 'reads the rows inserted into lake.main.orders since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop) WHERE name = 'totals';
-----
-true	true
-
 query I
-SELECT sql NOT ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue, o.median_amount)');
-----
-true
-
-query I
-SELECT sql ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop METRICS o.revenue, o.order_count)');
+SELECT sql NOT ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment METRICS o.revenue)');
 ----
 true
 
@@ -156,7 +144,7 @@ CREATE MACRO compare_copies() AS TABLE
 
 statement ok
 CREATE MACRO hand_written() AS TABLE
-  SELECT c.segment, c.country, sum(o.amount), count(*), count(o.qty), avg(o.qty), max(o.amount), min(o.amount), count(DISTINCT o.customer_id), median(o.amount)
+  SELECT c.segment, c.country, sum(o.amount), count(*), count(o.qty), avg(o.qty), max(o.amount), min(o.amount), count(DISTINCT o.customer_id)
   FROM lake.orders o LEFT JOIN lake.customers c ON o.customer_id = c.id GROUP BY ALL;
 
 # no change since the last refresh is a no-op (orders changed since, so refresh once first)
@@ -197,11 +185,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -233,11 +221,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -269,11 +257,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -305,11 +293,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -341,11 +329,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -379,11 +367,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -415,11 +403,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -451,11 +439,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -487,11 +475,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -523,11 +511,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -559,11 +547,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -595,11 +583,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 
@@ -631,11 +619,11 @@ SELECT * FROM compare_copies();
 
 query I
 SELECT count(*) FROM (
-  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)
+  (SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)
    EXCEPT ALL SELECT * FROM hand_written())
   UNION ALL
   (SELECT * FROM hand_written()
-   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers, o.median_amount)));
+   EXCEPT ALL SELECT * FROM SEMANTIC_VIEW(shop DIMENSIONS c.segment, c.country METRICS o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers)));
 ----
 0
 

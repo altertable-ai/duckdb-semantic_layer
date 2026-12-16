@@ -107,23 +107,6 @@ endloop
 statement ok
 RESET semantic_view_materializations;
 
-# a materialization storing the distinct count as a state is preferred
-statement ok
-ALTER SEMANTIC VIEW dr ADD MATERIALIZATION people_by_hour
-  AS DIMENSIONS events.utc_hour, events.identity_uuid METRICS events.people, events.event_count;
-
-query I
-SELECT sql ILIKE '%dr__people_by_hour%' AND sql ILIKE '%_map%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
-----
-true
-
-query II
-SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
-----
-2026-01-01 00:00:00	1
-2026-01-02 00:00:00	2
-2026-01-03 00:00:00	1
-
 # aggregating dimensions over the stored hours: a distinct count is counted over the stored rows of each identity; any
 # other aggregate without a stored state is read from the sources (never computed inline from the stored rows)
 statement ok

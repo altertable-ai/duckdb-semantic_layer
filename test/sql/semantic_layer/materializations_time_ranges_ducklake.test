@@ -35,14 +35,16 @@ CREATE SEMANTIC VIEW tr
   TABLES (events AS pa.main.events PRIMARY KEY (uuid))
   DIMENSIONS (
     events.identity_uuid AS events.identity_uuid,
+    events.session_id AS events.session_id,
     events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
   METRICS (
     events.event_count AS count(*),
     events.visits AS count(DISTINCT events.session_id));
 
+# the visits are counted over the stored sessions
 statement ok
 ALTER SEMANTIC VIEW tr ADD MATERIALIZATION hourly IN pa
-  AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count, events.visits;
+  AS DIMENSIONS events.identity_uuid, events.utc_hour, events.session_id METRICS events.event_count;
 
 statement ok
 CREATE SEMANTIC VIEW tr_time

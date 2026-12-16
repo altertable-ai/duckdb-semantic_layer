@@ -71,6 +71,7 @@ CREATE SEMANTIC VIEW product_analytics
   DIMENSIONS (
     events.distinct_id        AS events.distinct_id,
     events.identity_uuid      AS events.identity_uuid,
+    events.session_id         AS events.session_id,
     events.utc_hour           AS date_trunc('hour', timezone('UTC', events."timestamp")),
     events.utc_day            AS CAST(timezone('UTC', events."timestamp") AS DATE),
     identities.uuid           AS identities.uuid,
@@ -86,8 +87,8 @@ CREATE SEMANTIC VIEW product_analytics
     events.people         AS count(DISTINCT identities.uuid));
 
 .timer on
+-- the sessions are stored, and the visits counted over them: a session spans at most two stored hours
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN pa
-  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at, events.last_country,
-             events.last_city;
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour, events.session_id
+     METRICS events.event_count, events.first_event_at, events.last_event_at, events.last_country, events.last_city;
 .timer off

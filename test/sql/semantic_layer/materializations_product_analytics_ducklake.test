@@ -61,6 +61,7 @@ CREATE SEMANTIC VIEW product_analytics
   DIMENSIONS (
     events.distinct_id          AS events.distinct_id,
     events.identity_uuid        AS events.identity_uuid,
+    events.session_id           AS events.session_id,
     events.utc_hour             AS date_trunc('hour', timezone('UTC', events."timestamp")),
     events.utc_day              AS CAST(timezone('UTC', events."timestamp") AS DATE),
     identities.uuid             AS identities.uuid,
@@ -75,10 +76,11 @@ CREATE SEMANTIC VIEW product_analytics
     events.last_event_at  AS max(events."timestamp"),
     events.people      AS count(DISTINCT identities.uuid));
 
+# the sessions are stored: the visits are counted over them
 statement ok
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN pa
-  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour, events.session_id
+     METRICS events.event_count, events.first_event_at, events.last_event_at;
 
 # a zone-independent, incremental materialization: no time zone recorded, no reason to refuse
 query IIII

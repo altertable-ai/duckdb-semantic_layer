@@ -718,9 +718,7 @@ group of the materialization's dimensions and holds the *state* of every aggrega
 that coarser queries and incremental refreshes stay exact: `SUM` stores a sum and a count, `AVG` a sum and a count,
 `COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
 its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
-rows of the group. `histogram(x)` and `count(DISTINCT x)` store a histogram of `x` (each distinct value and its
-number of rows), which grows with the distinct values per group: it suits fine grains (a few sessions per person),
-not coarse ones (the sessions per country and day). Other aggregates (`median`, ...) are stored as they are. A
+rows of the group. Other aggregates (`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. A
 materialization storing a time bucket (see Time ranges below) is clustered by it (partitioned by month on DuckLake,
 sorted on DuckDB), so that a range filter reads only the matching files and row groups.
 Physical table names include a persisted allocation ID, so identically named views in different schemas or
@@ -733,9 +731,9 @@ its aggregates, the query's dimensions and `WHERE` clause can be computed from t
 rolls the stored groups up (`SUM` of sums, sum of sums divided by sum of counts for `AVG`, ...); aggregates stored as
 they are only answer queries at the materialization's own grain. When several materializations qualify, the one with
 the fewest dimensions (the fewest groups to aggregate) is read. Derived metrics combine blocks read from
-materializations and blocks computed from the sources. A `count(DISTINCT k)` the materialization does not store is
-still answered when `k` can be computed from its stored dimensions (the people per day from a materialization per
-person and hour).
+materializations and blocks computed from the sources. A `count(DISTINCT k)` (a metric or an aggregating dimension)
+the materialization does not store is still answered, at any grain, when `k` can be computed from its stored
+dimensions: storing the sessions per person and hour answers the visits per person or per day.
 
 **Joining tables back.** A materialization storing a relationship's key (its referencing columns or dimension, or the
 referenced key) also serves the dimensions of the referenced table and of the tables it references: they are joined to
@@ -804,8 +802,8 @@ SELECT * FROM SEMANTIC_VIEW(product_analytics
 ```
 
 `benchmark/product_analytics/setup.sql` is a complete example: events keyed to identities through identity merges,
-and one materialization per person and UTC hour serving the active people, people over time and per-day activity
-([measurements](docs/benchmarks.md#product-analytics-queries)).
+and one materialization per person, UTC hour and session serving the active people, people over time and per-day
+activity ([measurements](docs/benchmarks.md#product-analytics-queries)).
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
@@ -828,9 +826,8 @@ metadata, reads their inserted and deleted rows since the last refresh (`ducklak
   SUM(orders.amount))` aggregated again by `AVG(customers.order_total)`) recompute, as of before and as of now, the
   rows whose nested aggregation reads them; here too `AUTO` rebuilds the block instead;
 - `SUM`, `COUNT` and `AVG` states are updated arithmetically; groups whose row count drops to zero disappear;
-- `MIN` / `MAX`, `arg_min` / `arg_max` and the histograms of `histogram(x)` / `count(DISTINCT x)` merge new rows
-  directly, and groups that lost rows are recomputed from the sources, like every affected group of an aggregate
-  stored as is.
+- `MIN` / `MAX` and `arg_min` / `arg_max` merge new rows directly, and groups that lost rows are recomputed from the
+  sources, like every affected group of an aggregate stored as is.
 
 A refresh falls back to a full rebuild (or fails in `INCREMENTAL` mode) when a source is not a DuckLake table, a
 dimension aggregates other rows, a metric uses a subquery, a replaceable SQL macro, or a nested aggregation of anything but the columns of a
