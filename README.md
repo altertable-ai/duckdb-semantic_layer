@@ -872,6 +872,7 @@ CREATE SEMANTIC VIEW product_analytics
     events.distinct_id   AS events.distinct_id,
     events.identity_uuid AS events.identity_uuid,
     events.utc_hour      AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    events.utc_day       AS CAST(timezone('UTC', events."timestamp") AS DATE),
     identities.uuid      AS identities.uuid,
     identities.is_identified AS identities.is_identified,
     identities.first_event_at AS min(events."timestamp"),
@@ -882,11 +883,12 @@ CREATE SEMANTIC VIEW product_analytics
     events.visits      AS count(DISTINCT events.session_id),
     events.first_event_at AS min(events."timestamp"),
     events.last_event_at  AS max(events."timestamp"),
-    events.people      AS count(DISTINCT identities.uuid));
+    events.people      AS count(DISTINCT identities.uuid),
+    events.day_histogram AS histogram(events.utc_day));
 
 ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events_hourly IN lake.pa
   AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour
-     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at;
+     METRICS events.event_count, events.visits, events.first_event_at, events.last_event_at, events.day_histogram;
 ```
 
 The materialization depends on no time zone (its `time_zone` is NULL, so every session reads it), is refreshed
@@ -898,7 +900,20 @@ offsets:
   identity: a merge appended to the overrides changes the result without a refresh;
 - **sparklines**: the same (`identities.uuid` with `events.event_count`, `events.visits`) grouped by `date_trunc('day', events."timestamp")` in a range, in the session's zone;
 - **people over time**: `DIMENSIONS metric_time.day METRICS events.people` (or per `identities.is_identified`),
-  counting the identities over the stored groups.
+  counting the identities over the stored groups;
+- **activity histograms**: the events per UTC day of each person, as one map, over the last 30 days:
+
+  ```sql
+  SELECT * FROM SEMANTIC_VIEW(product_analytics
+    DIMENSIONS identities.uuid METRICS events.day_histogram    -- {2026-03-02=4, 2026-03-05=1, ...}
+    WHERE events.utc_hour >= date_trunc('day', timezone('UTC', now())) - INTERVAL 29 DAY);
+  ```
+
+  The filter on the stored hour reads no event table; `now()` is evaluated once per query, so the window moves
+  without a refresh. An hour lies within one UTC day, so each stored row holds a one-key map, and a person's merged
+  map has one key per active day of the range: days without events are absent, not zero. Filtering
+  `events."timestamp" >= now() - INTERVAL 30 DAY` instead also aggregates the sources of its partial first hour.
+  The days are UTC days: days of the session's zone would make the stored values depend on it (see Time zones).
 
 The first and last event times and the visits of a person are aggregating dimensions rolled up from the stored
 `MIN` / `MAX` states and histograms: no event table is read for the all-time list, nor for a range other than its
