@@ -1047,6 +1047,37 @@ SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN product
 ----
 true	NULL
 
+# the definition changes mid-scenario: re-applied with one more aggregate, it is rebuilt; re-applied as it is, it is kept
+query I
+ALTER SEMANTIC VIEW product_analytics ADD OR REPLACE MATERIALIZATION identity_events_hourly IN pa
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour, events.session_id
+     METRICS events.event_count, events.first_event_at, events.last_event_at, arg_max(events.event, events."timestamp") AS last_event;
+----
+Materialization successfully replaced and rebuilt.
+
+query I
+ALTER SEMANTIC VIEW product_analytics ADD OR REPLACE MATERIALIZATION identity_events_hourly IN pa
+  AS DIMENSIONS events.distinct_id, events.identity_uuid, events.utc_hour, events.session_id
+     METRICS events.event_count, events.first_event_at, events.last_event_at, arg_max(events.event, events."timestamp") AS last_event;
+----
+Materialization unchanged, statement succeeded.
+
+query IIIII
+SELECT metrics, last_change, last_refresh_detail, incremental, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+[events.event_count, events.first_event_at, events.last_event_at, last_event]	UNCHANGED	initial build	true	true
+
+query I
+SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS arg_max(events.event, events."timestamp") AS last_event)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS arg_max(events.event, events."timestamp") AS last_event) ORDER BY 1;
+----
+i1	$pageview
+i3	$pageview
+
 # the plan, in UTC
 query I
 SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') AND sql NOT ILIKE '%ducklake_table_insertions%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid, identities.first_event_at, identities.last_event_at, identities.visits METRICS events.event_count WHERE events."timestamp" >= ''2026-01-01'' AND events."timestamp" < ''2026-01-31'')');

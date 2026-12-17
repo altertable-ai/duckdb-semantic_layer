@@ -702,7 +702,7 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 ```
 
 ```sql
-ALTER SEMANTIC VIEW <view> ADD MATERIALIZATION [IF NOT EXISTS] <name>
+ALTER SEMANTIC VIEW <view> ADD [OR REPLACE] MATERIALIZATION [IF NOT EXISTS] <name>   -- not both
   [REFRESH_MODE = AUTO | FULL | INCREMENTAL] [TIME_ZONE = '<zone>'] [IN <database>[.<schema>]]
   AS DIMENSIONS <dimension> [, ...] METRICS <metric> [, ...]
 ALTER SEMANTIC VIEW <view> REFRESH MATERIALIZATION <name> [AUTO | FULL | INCREMENTAL]
@@ -855,6 +855,26 @@ already stored with the same definition reattaches it too: this is how one store
 comes back. `DROP SEMANTIC VIEW` and `DROP MATERIALIZATION` drop the tables and records of the attached
 materializations, and renaming the view keeps them; one not reattached yet is left untouched. A DuckLake catalog
 attached under another name is found again (materializations stored in in-memory databases are gone with them).
+
+**Re-applying a definition.** A caller that keeps materialization definitions in code and re-applies them on every
+run should use `ADD OR REPLACE MATERIALIZATION` (`IF NOT EXISTS` only checks the name). The new definition is compared
+with the stored one as planned, not as written: whitespace, case and identifier quoting do not matter.
+
+- Not stored: it is added.
+- The same dimensions, aggregates, storage (`IN`), time setting (`TIME_ZONE`, or the session `TimeZone` recorded
+  for zone-dependent values), `REFRESH_MODE`, and aggregate and dimension names: nothing is done. Nothing is built or
+  scanned, and the tables, snapshots and incremental state are kept.
+- The same stored rows with another `REFRESH_MODE` or other names: the recorded definition is replaced and the tables
+  are kept.
+- Other dimensions, aggregates, storage or time setting: the new definition is built and the previous tables are
+  dropped. As with other materialization DDL, a failed build leaves the previous materialization serving. When the
+  storage database changes, each database commits separately, the new one first.
+
+The statement's status and the `last_change` column of `SHOW SEMANTIC MATERIALIZATIONS` say `ADDED`, `UNCHANGED` or
+`REPLACED`. The connections of an instance share its semantic views: they read the new definition from their next
+query, and a transaction older than the replacement, which does not see the new tables, reads the sources. Another
+instance keeps the definition it holds until it re-creates the view, which reattaches the new one. Until then it finds
+the previous tables dropped and reads the sources. Tables kept by a replacement are valid for both definitions.
 
 Valid materializations can be reattached from read-only storage; adding, refreshing, dropping or renaming them
 requires writable storage. DDL stages its storage changes before publishing the new semantic view, so a failed
@@ -1015,7 +1035,7 @@ SERVICE`, `AI_SQL_GENERATION`, `AI_QUESTION_CATEGORIZATION`, `AI_VERIFIED_QUERIE
 - `MAX_STALENESS` is a number of seconds. Materializations of DuckDB tables, whose changes cannot be tracked, are only
   read within it.
 - `REFRESH MATERIALIZATION` accepts an explicit `AUTO`, `FULL` or `INCREMENTAL` mode, and `ADD MATERIALIZATION` a
-  storage database (`IN`).
+  storage database (`IN`) and an `OR REPLACE` form.
 - Expressions may reference physical columns of other logical tables directly (Snowflake requires a fact).
 - Metric `FILTER (WHERE ...)`, `OFFSET (<dimension> BY <interval>)` and `CUMULATIVE (...)` clauses, and the built-in
   time spine (`TIME (<column>)`, logical table `metric_time`) are extensions, modeled on

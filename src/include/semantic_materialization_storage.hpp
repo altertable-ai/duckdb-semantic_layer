@@ -29,6 +29,9 @@ bool ReattachStoredMaterialization(SemanticMaterialization &materialization,
 void WriteMetadata(Connection &connection, const SemanticModel &model, const SemanticMaterialization &materialization,
                    const SemanticMaterializationState &state, const map<string, idx_t> &watermark,
                    timestamp_t verified_at, const string &outcome, const string &detail);
+//! Records the definition `model` gives a materialization in its metadata row, keeping its tables and refresh state
+void UpdateStoredDefinition(Connection &connection, const SemanticModel &model,
+                            const SemanticMaterialization &materialization);
 void UpdateMetadata(Connection &connection, const SemanticMaterialization &materialization,
                     const SemanticMaterializationState &state, const map<string, idx_t> &watermark,
                     timestamp_t verified_at, const string &outcome, const string &detail);
