@@ -46,6 +46,8 @@ set(EXTENSION_SOURCES
     src/semantic_standard_form.cpp
     src/semantic_time_reads.cpp
     src/semantic_time_spine.cpp
+    src/semantic_time_zone.cpp
+    src/semantic_time_buckets.cpp
     src/semantic_statement_visitor.cpp
     src/semantic_layer_registry.cpp
     src/parser/semantic_layer_grammar.cpp)

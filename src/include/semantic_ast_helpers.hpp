@@ -10,7 +10,9 @@
 #pragma once
 
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -20,6 +22,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
@@ -46,10 +49,64 @@ inline unique_ptr<ParsedExpression> &ArgumentMutable(FunctionExpression &functio
 	return function.GetArgumentsMutable()[index].GetExpressionMutable();
 }
 
+//! Whether a call orders its arguments (an ordered aggregate: string_agg(x ORDER BY y), ...)
+inline bool HasOrderBy(const FunctionExpression &function) {
+	return function.OrderBy() && !function.OrderBy()->orders.empty();
+}
+
+//! `expr` when it is a plain call name(<arguments>), with `arguments` positional arguments: not an operator, with no
+//! DISTINCT, FILTER or ORDER BY; else null
+inline optional_ptr<const FunctionExpression> PlainCall(const ParsedExpression &expr, const char *name,
+                                                        idx_t arguments) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &function = expr.Cast<FunctionExpression>();
+	if (function.IsOperator() || function.Distinct() || function.Filter() || HasOrderBy(function) ||
+	    ArgumentCount(function) != arguments ||
+	    !StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), name)) {
+		return nullptr;
+	}
+	return &function;
+}
+
 //! name(children...), or an operator such as "-" when `is_operator`
 inline unique_ptr<ParsedExpression> Call(const string &name, vector<unique_ptr<ParsedExpression>> children,
                                          bool is_operator = false) {
 	return make_uniq<FunctionExpression>(Identifier(name), std::move(children), nullptr, nullptr, false, is_operator);
+}
+
+//! left <op> right, with an operator such as "+" or "-"
+inline unique_ptr<ParsedExpression> BinaryOperator(const string &op, unique_ptr<ParsedExpression> left,
+                                                   unique_ptr<ParsedExpression> right) {
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(std::move(left));
+	children.push_back(std::move(right));
+	return Call(op, std::move(children), true);
+}
+
+//! CASE WHEN condition THEN then ELSE otherwise END
+inline unique_ptr<ParsedExpression> Case(unique_ptr<ParsedExpression> condition, unique_ptr<ParsedExpression> then,
+                                         unique_ptr<ParsedExpression> otherwise) {
+	auto result = make_uniq<CaseExpression>();
+	CaseCheck check;
+	check.when_expr = std::move(condition);
+	check.then_expr = std::move(then);
+	result->CaseChecksMutable().push_back(std::move(check));
+	result->ElseMutable() = std::move(otherwise);
+	return std::move(result);
+}
+
+//! `expr` with every subtree equal to `from` replaced by a copy of `to`
+inline unique_ptr<ParsedExpression> Substitute(const ParsedExpression &expr, const ParsedExpression &from,
+                                               const ParsedExpression &to) {
+	if (expr.Equals(from)) {
+		return to.Copy();
+	}
+	auto result = expr.Copy();
+	ParsedExpressionIterator::EnumerateChildren(
+	    *result, [&](unique_ptr<ParsedExpression> &child) { child = Substitute(*child, from, to); });
+	return result;
 }
 
 inline unique_ptr<ParsedExpression> Compare(ExpressionType type, unique_ptr<ParsedExpression> left,
@@ -98,6 +155,18 @@ inline unique_ptr<SelectStatement> MakeSelectStatement(unique_ptr<QueryNode> nod
 
 inline unique_ptr<TableRef> MakeSubqueryRef(unique_ptr<QueryNode> node, const string &alias) {
 	return make_uniq<SubqueryRef>(MakeSelectStatement(std::move(node)), Identifier(alias));
+}
+
+//! UNION ALL BY NAME of `children` (the only one, when there is one)
+inline unique_ptr<QueryNode> UnionAllByName(vector<unique_ptr<QueryNode>> children) {
+	if (children.size() == 1) {
+		return std::move(children[0]);
+	}
+	auto result = make_uniq<SetOperationNode>();
+	result->setop_type = SetOperationType::UNION_BY_NAME;
+	result->setop_all = true;
+	result->children = std::move(children);
+	return std::move(result);
 }
 
 inline unique_ptr<ParsedExpression> MakeScalarSubquery(unique_ptr<QueryNode> node) {

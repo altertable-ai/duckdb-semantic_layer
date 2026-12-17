@@ -1,0 +1,355 @@
+# name: test/sql/semantic_layer/materializations_time_ranges_ducklake.test
+# description: range filters read from a materialization of UTC hours in DuckLake: whole hours from the stored rows and the rows inserted since, partial hours from the sources; incremental refresh; days of the session's zone (metric_time.day too) from the stored hours; people resolved through an identity merge
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/time_ranges.ducklake' AS pa (DATA_PATH '__TEST_DIR__/time_ranges_data');
+
+statement ok
+CREATE TABLE pa.main.events (uuid INT, "timestamp" TIMESTAMPTZ, identity_uuid VARCHAR, session_id VARCHAR);
+
+statement ok
+INSERT INTO pa.main.events VALUES
+  (1, '2026-01-01 23:30+00', 'i1', 's1'),
+  (2, '2026-01-02 10:00+00', 'i1', 's1'),
+  (3, '2026-01-02 10:45+00', 'i1', 's2'),
+  (4, '2026-01-02 11:15+00', 'i2', 's3'),
+  (5, '2026-01-03 00:10+00', 'i2', 's3'),
+  (6, '2026-03-28 23:30+00', 'i1', 's4'),
+  (7, '2026-03-29 21:59+00', 'i1', 's4'),
+  (8, '2026-03-29 22:00+00', 'i2', 's5');
+
+statement ok
+CREATE SEMANTIC VIEW tr
+  TABLES (events AS pa.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (
+    events.identity_uuid AS events.identity_uuid,
+    events.session_id AS events.session_id,
+    events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (
+    events.event_count AS count(*),
+    events.visits AS count(DISTINCT events.session_id));
+
+# the visits are counted over the stored sessions
+statement ok
+ALTER SEMANTIC VIEW tr ADD MATERIALIZATION hourly IN pa
+  AS DIMENSIONS events.identity_uuid, events.utc_hour, events.session_id METRICS events.event_count;
+
+statement ok
+CREATE SEMANTIC VIEW tr_time
+  TABLES (events AS pa.main.events PRIMARY KEY (uuid) TIME ("timestamp"))
+  DIMENSIONS (events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW tr_time ADD MATERIALIZATION hourly IN pa AS DIMENSIONS events.utc_hour METRICS events.event_count;
+
+query II
+SELECT sql ILIKE '%tr__hourly%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true
+
+# the whole hours are filtered in the scan of the stored rows (DuckLake prunes their files)
+query II
+EXPLAIN (FORMAT json) SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00');
+----
+physical_plan	<REGEX>:.*"Filters": "\(\(__sv_d1 >= '2026-01-02 11:00:00'::TIMESTAMP\) AND \(__sv_d1 <= '2026-03-29 21:00:00'::TIMESTAMP\)\)".*
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+i1	3	2
+i2	3	2
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" < TIMESTAMPTZ '2026-01-02 11:30+00');
+----
+2
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# rows inserted into partial hours (in and out of the range) and into a whole hour of it
+statement ok
+INSERT INTO pa.main.events VALUES
+  (9, '2026-01-02 10:50+00', 'i2', 's6'),
+  (10, '2026-01-03 00:20+00', 'i1', 's1'),
+  (11, '2026-01-02 10:10+00', 'i1', 's7'),
+  (12, '2026-03-29 22:45+00', 'i2', 's5'),
+  (13, '2026-03-29 22:15+00', 'i1', 's8');
+
+# the whole hours with the rows inserted since, the edges from the sources
+query III
+SELECT sql ILIKE '%tr__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true	true
+
+query II
+EXPLAIN (FORMAT json) SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00');
+----
+physical_plan	<REGEX>:.*"Filters": "\(\(__sv_d1 >= '2026-01-02 11:00:00'::TIMESTAMP\) AND \(__sv_d1 <= '2026-03-29 21:00:00'::TIMESTAMP\)\)".*
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+i1	5	4
+i2	4	3
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" < TIMESTAMPTZ '2026-01-02 11:30+00');
+----
+3
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# days of the session's zone from the stored UTC hours and the rows inserted since, with and without a range
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query II
+SELECT sql ILIKE '%tr__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc(''day'', events."timestamp") AS day METRICS events.event_count, events.visits)');
+----
+true	true
+
+query III
+SELECT sql ILIKE '%tr__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc(''day'', events."timestamp") AS day METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true	true
+
+query III
+SELECT sql ILIKE '%tr_time__hourly%', sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr_time DIMENSIONS metric_time.day METRICS events.event_count WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true	true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc('day', events."timestamp") AS day METRICS events.event_count, events.visits) ORDER BY 1;
+----
+2026-01-02 00:00:00+01	6	5
+2026-01-03 00:00:00+01	2	2
+2026-03-29 00:00:00+01	2	1
+2026-03-30 00:00:00+02	3	2
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS date_trunc('day', events."timestamp") AS day METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+2026-01-02 00:00:00+01	3	3
+2026-01-03 00:00:00+01	2	2
+2026-03-29 00:00:00+01	2	1
+2026-03-30 00:00:00+02	2	2
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tr_time DIMENSIONS metric_time.day METRICS events.event_count WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+2026-01-02	3
+2026-01-03	2
+2026-03-29	2
+2026-03-30	2
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';
+
+query I
+ALTER SEMANTIC VIEW tr REFRESH MATERIALIZATION hourly INCREMENTAL;
+----
+Materialization hourly refreshed (INCREMENTAL: 5 group(s) changed).
+
+query II
+SELECT sql ILIKE '%tr__hourly%' AND sql NOT ILIKE '%ducklake_table_insertions%', len(sql) - len(replace(sql, 'pa.main.events AS', '')) = 2 * len('pa.main.events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= ''2026-01-02 10:30+00'' AND events."timestamp" < ''2026-03-29 22:30+00'')');
+----
+true	true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS events.identity_uuid METRICS events.event_count, events.visits WHERE events."timestamp" >= '2026-01-02 10:30+00' AND events."timestamp" < '2026-03-29 22:30+00') ORDER BY 1;
+----
+i1	5	4
+i2	4	3
+
+query I
+SELECT * FROM SEMANTIC_VIEW(tr METRICS events.event_count WHERE events."timestamp" >= TIMESTAMPTZ '2026-01-02 10:30+00' AND events."timestamp" < TIMESTAMPTZ '2026-01-02 11:30+00');
+----
+3
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# people in a range: counted from the identities joined back to the stored rows, and to the edges
+statement ok
+CREATE TABLE pa.main.pa_events (uuid VARCHAR, timestamp TIMESTAMPTZ, event VARCHAR, distinct_id VARCHAR, identity_uuid VARCHAR);
+
+statement ok
+CREATE TABLE pa.main.identity_distinct_id_overrides (distinct_id VARCHAR, identity_uuid VARCHAR, version BIGINT);
+
+statement ok
+CREATE TABLE pa.main.identities (uuid VARCHAR, is_identified BOOLEAN);
+
+statement ok
+INSERT INTO pa.main.identities VALUES ('i1', true), ('i2', false);
+
+statement ok
+INSERT INTO pa.main.pa_events VALUES
+  ('e1', '2026-01-05 10:00:00+00', '$pageview', 'anon1', 'i1'),
+  ('e2', '2026-01-05 10:05:00+00', 'Signed Up', 'anon1', 'i1'),
+  ('e3', '2026-03-20 09:00:00+00', 'Purchased', 'user1', 'i1'),
+  ('e4', '2026-01-05 11:00:00+00', '$pageview', 'anon2', 'i2'),
+  ('e5', '2026-02-11 08:00:00+00', 'Signed Up', 'anon2', 'i2');
+
+statement ok
+CREATE SEMANTIC VIEW product_analytics
+  TABLES (
+    events     AS pa.main.pa_events PRIMARY KEY (uuid),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM pa.main.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS pa.main.identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)  REFERENCES overrides,
+    events (identity_key) REFERENCES identities)
+  DIMENSIONS (
+    events.distinct_id        AS events.distinct_id,
+    events.stored_identity    AS events.identity_uuid,
+    events.identity_key       AS COALESCE(overrides.identity_uuid, events.identity_uuid),
+    events.utc_hour           AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    identities.is_identified  AS identities.is_identified)
+  METRICS (
+    events.event_count        AS count(*),
+    events.people             AS count(DISTINCT identities.uuid));
+
+statement ok
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION hourly IN pa
+  AS DIMENSIONS events.distinct_id, events.stored_identity, events.utc_hour
+     METRICS events.event_count;
+
+query II
+SELECT sql ILIKE '%product_analytics__hourly%', len(sql) - len(replace(sql, 'pa.main.pa_events AS', '')) = 2 * len('pa.main.pa_events AS') FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics METRICS events.people, events.event_count WHERE events."timestamp" >= ''2026-01-05 10:03+00'' AND events."timestamp" < ''2026-03-20 09:30+00'')');
+----
+true	true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics METRICS events.people, events.event_count WHERE events."timestamp" >= '2026-01-05 10:03+00' AND events."timestamp" < '2026-03-20 09:30+00');
+----
+2	4
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people WHERE events."timestamp" >= '2026-01-05 10:03+00' AND events."timestamp" < '2026-03-20 09:30+00') ORDER BY 1;
+----
+false	1
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# an identity merge: anon2 now is i1
+statement ok
+INSERT INTO pa.main.identity_distinct_id_overrides VALUES ('anon2', 'i1', 1);
+
+query I
+SELECT sql ILIKE '%product_analytics__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics METRICS events.people, events.event_count WHERE events."timestamp" >= ''2026-01-05 10:03+00'' AND events."timestamp" < ''2026-03-20 09:30+00'')');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics METRICS events.people, events.event_count WHERE events."timestamp" >= '2026-01-05 10:03+00' AND events."timestamp" < '2026-03-20 09:30+00');
+----
+1	4
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people WHERE events."timestamp" >= '2026-01-05 10:03+00' AND events."timestamp" < '2026-03-20 09:30+00') ORDER BY 1;
+----
+true	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# the days of Dublin from the stored hours: its offsets are whole hours over the stored rows and those inserted since
+statement ok
+SET TimeZone = 'Europe/Dublin';
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count)');
+----
+true
+
+# a row inserted since, in 1910: Dublin ran 25 minutes 21 seconds behind UTC until 1916, so the stored hour of
+# 00:50 UTC starts on the day before that row's. The instants of the rows inserted since are those of the source's
+# statistics.
+statement ok
+INSERT INTO pa.main.events VALUES (14, '1910-01-15 00:50+00', 'i1', 's9');
+
+query I
+SELECT sql ILIKE '%tr__hourly%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count)');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tr DIMENSIONS CAST(events."timestamp" AS DATE) AS day METRICS events.event_count) WHERE day < DATE '2000-01-01';
+----
+1910-01-15	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+statement ok
+SET TimeZone = 'UTC';

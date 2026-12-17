@@ -857,6 +857,7 @@ private:
 	void CheckRowLevelMember(SemanticAnalyzer &analyzer, idx_t m, const string &what) {
 		auto &member = model->members[m];
 		CheckChildAggregations(analyzer, *member.resolved, member.table, what);
+		member.aggregates = analyzer.ContainsAggregateOrMetric(*member.resolved);
 		set<idx_t> tables;
 		analyzer.RowTables(*member.resolved, member.table, tables, what);
 		for (auto table : tables) {

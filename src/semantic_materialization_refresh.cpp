@@ -7,6 +7,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -14,9 +15,12 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "semantic_aggregate_state.hpp"
 #include "semantic_ast_helpers.hpp"
 #include "semantic_catalog_lookup.hpp"
@@ -280,13 +284,17 @@ private:
 		return Execute("SELECT count(*) FROM " + table)->Collection().GetValue(0, 0).GetValue<idx_t>();
 	}
 
-	//! CREATE OR REPLACE [TEMP] TABLE <catalog>.<schema>.<table> AS <select>
+	//! CREATE OR REPLACE [TEMP] TABLE <catalog>.<schema>.<table> AS <select>, its layout set by `layout` (when given)
 	void CreateTableAs(const string &catalog, const string &schema, const string &table,
-	                   unique_ptr<SelectStatement> select, bool temporary) {
+	                   unique_ptr<SelectStatement> select, bool temporary,
+	                   const std::function<void(CreateTableInfo &info)> &layout = nullptr) {
 		auto info = make_uniq<CreateTableInfo>(MakeQualifiedName(catalog, schema, table));
 		info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
 		info->temporary = temporary;
 		info->query = std::move(select);
+		if (layout) {
+			layout(*info);
+		}
 		auto create = make_uniq<CreateStatement>();
 		create->info = std::move(info);
 		Execute(std::move(create));
@@ -294,6 +302,30 @@ private:
 
 	void CreateTempTableAs(const string &table, unique_ptr<SelectStatement> select) {
 		CreateTableAs(TEMP_CATALOG, DEFAULT_SCHEMA, table, std::move(select), true);
+	}
+
+	//! The layout of a DuckLake table clustered by the time bucket `column`: PARTITIONED BY its year and month (a
+	//! range read skips the files of other months) and SORTED BY it, which later inserts and compactions keep (the
+	//! parallel writes of a build mostly do not: its files are ordered once compacted). SORTED BY needs the
+	//! partitions anyway: DuckLake fails to write an unpartitioned SORTED BY table with several threads.
+	static void ClusterDuckLakeTable(CreateTableInfo &info, const string &column) {
+		for (auto part : {"year", "month"}) {
+			vector<unique_ptr<ParsedExpression>> children;
+			children.push_back(ColumnRef(column));
+			info.partition_keys.push_back(Call(part, std::move(children)));
+		}
+		info.sort_keys.push_back(ColumnRef(column));
+	}
+
+	//! `select` in the order of `column`
+	static unique_ptr<SelectStatement> OrderedBy(unique_ptr<SelectStatement> select, const string &column) {
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->from_table = make_uniq<SubqueryRef>(std::move(select), Identifier("__sv_built"));
+		auto order = make_uniq<OrderModifier>();
+		order->orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, ColumnRef(column));
+		node->modifiers.push_back(std::move(order));
+		return MakeSelectStatement(std::move(node));
 	}
 
 	unique_ptr<SelectStatement> States(idx_t b, const SemanticCompileOptions &options) {
@@ -306,13 +338,32 @@ private:
 		    options);
 	}
 
+	//! Rebuilds the table of block `b` from the sources, clustered by its time bucket (SortDimension): a DuckLake
+	//! table with ClusterDuckLakeTable, a DuckDB table written in its order
+	void BuildBlock(idx_t b, const SemanticCompileOptions &options) {
+		auto states = States(b, options);
+		auto bucket = materialization.blocks[b].SortDimension();
+		auto &table = state.tables[b];
+		if (!bucket.IsValid()) {
+			CreateTableAs(state.catalog, state.schema, table, std::move(states), false);
+			return;
+		}
+		auto column = SemanticDimensionColumn(bucket.GetIndex());
+		if (SemanticIsDuckLakeCatalog(Catalog::GetCatalog(*connection.context, Identifier(state.catalog)))) {
+			CreateTableAs(state.catalog, state.schema, table, std::move(states), false,
+			              [&](CreateTableInfo &info) { ClusterDuckLakeTable(info, column); });
+			return;
+		}
+		CreateTableAs(state.catalog, state.schema, table, OrderedBy(std::move(states), column), false);
+	}
+
 	void FullBuild(const map<string, idx_t> &snapshots) {
 		Execute("CREATE SCHEMA IF NOT EXISTS " + QuoteIdentifier(state.catalog) + "." + QuoteIdentifier(state.schema));
 		RefreshSources sources(model, inventory.by_table, snapshots);
 		SemanticCompileOptions options;
 		options.sources = &sources;
 		for (idx_t b = 0; b < materialization.blocks.size(); b++) {
-			CreateTableAs(state.catalog, state.schema, state.tables[b], States(b, options), false);
+			BuildBlock(b, options);
 		}
 	}
 
@@ -353,7 +404,7 @@ private:
 				RefreshSources sources(model, inventory.by_table, current);
 				SemanticCompileOptions options;
 				options.sources = &sources;
-				CreateTableAs(state.catalog, state.schema, state.tables[b], States(b, options), false);
+				BuildBlock(b, options);
 				for (auto table : changed) {
 					if (table != home) {
 						auto kind = materialization.blocks[b].tables.count(table) ? "dimension table" : "child table";
@@ -497,9 +548,7 @@ private:
 		for (auto &expr : Parser::GetBuiltinParser().ParseExpressionList(Join(delta_columns, ", "))) {
 			delta->select_list.push_back(std::move(expr));
 		}
-		auto unions = make_uniq<SetOperationNode>();
-		unions->setop_type = SetOperationType::UNION_BY_NAME;
-		unions->setop_all = true;
+		vector<unique_ptr<QueryNode>> signed_parts;
 		for (auto &part : parts) {
 			auto signed_part = make_uniq<SelectNode>();
 			signed_part->select_list.push_back(make_uniq<StarExpression>());
@@ -507,10 +556,10 @@ private:
 			sign->SetAlias(Identifier("__sv_sign"));
 			signed_part->select_list.push_back(std::move(sign));
 			signed_part->from_table = make_uniq<SubqueryRef>(std::move(part.first), Identifier("__sv_part"));
-			unions->children.push_back(std::move(signed_part));
+			signed_parts.push_back(std::move(signed_part));
 		}
 		GroupByAll(*delta);
-		delta->from_table = MakeSubqueryRef(std::move(unions), "__sv_parts");
+		delta->from_table = MakeSubqueryRef(UnionAllByName(std::move(signed_parts)), "__sv_parts");
 		CreateTempTableAs("__sv_delta", MakeSelectStatement(std::move(delta)));
 		// merge it: stored state + delta
 		vector<string> matches;
@@ -624,6 +673,11 @@ SemanticMaterializationRefreshResult BuildSemanticMaterialization(ClientContext 
                                                                   const SemanticModel &model,
                                                                   SemanticMaterialization &materialization) {
 	auto &state = *materialization.state;
+	// `connection` is that of the whole storage change: the materialization's setting is set for its build only
+	unique_ptr<SemanticTimeSettingScope> time_setting;
+	if (materialization.time_dependency) {
+		time_setting = make_uniq<SemanticTimeSettingScope>(connection, materialization.time_dependency->setting);
+	}
 	if (Catalog::GetCatalog(context, Identifier(materialization.storage_catalog)).GetAttached().IsReadOnly()) {
 		throw BinderException("database \"%s\" is read-only", materialization.storage_catalog);
 	}
@@ -673,6 +727,10 @@ string RefreshSemanticMaterialization(ClientContext &context, const SemanticMode
 		}
 	}
 	Connection connection(*context.db);
+	unique_ptr<SemanticTimeSettingScope> time_setting;
+	if (materialization.time_dependency) {
+		time_setting = make_uniq<SemanticTimeSettingScope>(connection, materialization.time_dependency->setting);
+	}
 	connection.BeginTransaction();
 	auto result = MaterializationRefresh(context, model, materialization, connection).Refresh(mode);
 	connection.Commit();

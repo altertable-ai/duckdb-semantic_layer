@@ -291,6 +291,9 @@ void ParsedSemanticMaterialization::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(103, "warehouse", warehouse);
 	serializer.WritePropertyWithDefault<string>(104, "storage_catalog", storage_catalog);
 	serializer.WritePropertyWithDefault<string>(105, "storage_schema", storage_schema);
+	serializer.WritePropertyWithDefault<string>(106, "time_zone", time_zone);
+	serializer.WritePropertyWithDefault<string>(107, "recorded_time_zone", recorded_time_zone);
+	serializer.WritePropertyWithDefault<string>(108, "recorded_calendar", recorded_calendar);
 }
 
 ParsedSemanticMaterialization ParsedSemanticMaterialization::Copy() const {
@@ -300,6 +303,9 @@ ParsedSemanticMaterialization ParsedSemanticMaterialization::Copy() const {
 	result.warehouse = warehouse;
 	result.storage_catalog = storage_catalog;
 	result.storage_schema = storage_schema;
+	result.time_zone = time_zone;
+	result.recorded_time_zone = recorded_time_zone;
+	result.recorded_calendar = recorded_calendar;
 	for (auto &item : items) {
 		ParsedSemanticQueryItem copy;
 		copy.kind = item.kind;
@@ -331,6 +337,9 @@ ParsedSemanticMaterialization ParsedSemanticMaterialization::Deserialize(Deseria
 	result.warehouse = deserializer.ReadProperty<string>(103, "warehouse");
 	result.storage_catalog = deserializer.ReadPropertyWithDefault<string>(104, "storage_catalog");
 	result.storage_schema = deserializer.ReadPropertyWithDefault<string>(105, "storage_schema");
+	result.time_zone = deserializer.ReadPropertyWithDefault<string>(106, "time_zone");
+	result.recorded_time_zone = deserializer.ReadPropertyWithDefault<string>(107, "recorded_time_zone");
+	result.recorded_calendar = deserializer.ReadPropertyWithDefault<string>(108, "recorded_calendar");
 	return result;
 }
 

@@ -215,6 +215,9 @@ struct SemanticMember {
 	optional_idx offset;
 	//! CUMULATIVE (metrics only): index into SemanticModel::cumulatives
 	optional_idx cumulative;
+	//! Whether its definition aggregates (row-level members only: a dimension or fact aggregating the rows of a table
+	//! referencing its own, read as a child aggregate)
+	bool aggregates = false;
 
 	SemanticMemberKind Kind() const {
 		return parsed->kind;

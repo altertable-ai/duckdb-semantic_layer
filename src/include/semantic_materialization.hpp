@@ -21,6 +21,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_query_compiler.hpp"
+#include "semantic_time_buckets.hpp"
+#include "semantic_time_zone.hpp"
 
 namespace duckdb {
 
@@ -79,6 +81,9 @@ struct SemanticMaterializedBlock {
 	set<idx_t> nested_tables;
 	vector<SemanticChildDependency> children;
 	bool dependencies_complete = true;
+	//! Its stored dimensions that are time buckets (SemanticTimeBucket), in dimension order: its builds cluster its
+	//! rows by one, and reads serve range filters and coarser buckets from them
+	vector<SemanticTimeBucket> time_buckets;
 
 	SemanticMaterializedBlock() = default;
 	SemanticMaterializedBlock(const SemanticMaterializedBlock &) = delete;
@@ -91,6 +96,18 @@ struct SemanticMaterializedBlock {
 		auto result = tables;
 		result.insert(nested_tables.begin(), nested_tables.end());
 		return result;
+	}
+
+	//! The stored dimension its builds cluster its rows by, so that a filter on it (a range read, see
+	//! semantic_time_buckets.hpp) skips the files and row groups outside its values: the first stored time bucket in
+	//! UTC, else the first in another zone; invalid without one
+	optional_idx SortDimension() const {
+		for (auto &bucket : time_buckets) {
+			if (bucket.IsUtc()) {
+				return bucket.dimension;
+			}
+		}
+		return time_buckets.empty() ? optional_idx() : optional_idx(time_buckets[0].dimension);
 	}
 };
 
@@ -141,6 +158,9 @@ public:
 	//! What its tables hold (a hash of the queries building them): stored tables with the same fingerprint, at a
 	//! known watermark, can be reattached as they are
 	string fingerprint;
+	//! How its stored values depend on the time setting (the recorded one, see
+	//! ParsedSemanticMaterialization::recorded_time_zone), or null when they do not
+	unique_ptr<SemanticTimeDependency> time_dependency;
 
 	shared_ptr<SemanticMaterializationState> state;
 
@@ -223,12 +243,24 @@ private:
 	//! The materialization's status, checked once per query
 	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
 	//! The first read `match` (materialization, block index, its stored dimensions as `block` reads them) finds in a
-	//! stored block of `home` and `using_relationships` whose rows are fresh
+	//! stored block of `home` and `using_relationships` whose rows are fresh, of stored aggregates only; else the
+	//! first deriving some
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);
-	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail)
-	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias);
+	//! The instants the rows read from block `block` hold in the column of its time bucket `bucket`: bounded by the
+	//! statistics of their stored bucket column, and of the column's table for the rows inserted since
+	//! (SemanticMaterializationTail); not known (infinite) when they are not
+	SemanticInstantRange StoredInstants(const SemanticMaterialization &materialization, idx_t block,
+	                                    const SemanticTimeBucket &bucket);
+	//! The time buckets of block `block` as a query with the conjuncts `expanded_conjuncts` (which must outlive them)
+	//! reads them
+	unique_ptr<SemanticStoredTimes> StoredTimes(const SemanticMaterialization &materialization, idx_t block,
+	                                            const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts);
+	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail).
+	//! With `range`, those of its whole buckets, and the states of the rows of its partial buckets from the sources.
+	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias,
+	                                optional_ptr<const SemanticTimeRange> range = nullptr);
 
 	ClientContext &context;
 	const SemanticModel &model;

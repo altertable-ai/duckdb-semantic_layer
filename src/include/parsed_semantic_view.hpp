@@ -181,7 +181,8 @@ enum class SemanticRefreshMode : uint8_t {
 
 string SemanticRefreshModeToString(SemanticRefreshMode mode);
 
-//! ALTER SEMANTIC VIEW ... ADD MATERIALIZATION <name> [REFRESH_MODE = ...] AS DIMENSIONS ... METRICS ...
+//! ALTER SEMANTIC VIEW ... ADD MATERIALIZATION <name> [REFRESH_MODE = ...] [TIME_ZONE = ...] AS DIMENSIONS ... METRICS
+//! ...
 struct ParsedSemanticMaterialization {
 	string name;
 	//! Dimension and metric items, as in SEMANTIC_VIEW(...)
@@ -192,6 +193,13 @@ struct ParsedSemanticMaterialization {
 	//! IN <database>[.<schema>]: where its tables are stored (empty: the semantic view's database)
 	string storage_catalog;
 	string storage_schema;
+	//! TIME_ZONE = '<zone>' (empty: the session's)
+	string time_zone;
+	//! The TimeZone and Calendar its stored values are computed in, when they depend on them (see
+	//! semantic_time_zone.hpp): recorded when it is first planned, so that its later plannings (ALTER, restores in
+	//! other sessions) use the same; empty before, or when they depend on none
+	string recorded_time_zone;
+	string recorded_calendar;
 
 	ParsedSemanticMaterialization() = default;
 	ParsedSemanticMaterialization(const ParsedSemanticMaterialization &) = delete;

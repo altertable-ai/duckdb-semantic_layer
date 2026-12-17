@@ -1,0 +1,232 @@
+# name: test/sql/semantic_layer/materializations_time_zones_ducklake.test
+# description: materializations storing time-zone-dependent values are built, refreshed and read in their recorded zone, also with identity merges
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/time_zones.ducklake' AS tzl (DATA_PATH '__TEST_DIR__/time_zones_data');
+
+statement ok
+CREATE TABLE tzl.main.events (uuid INT, "timestamp" TIMESTAMPTZ);
+
+statement ok
+INSERT INTO tzl.main.events VALUES (1, '2026-01-01 23:30:00+00'), (2, '2026-01-02 10:00:00+00');
+
+statement ok
+CREATE SEMANTIC VIEW tzl_view TABLES (events AS tzl.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.day AS CAST(events."timestamp" AS DATE))
+  METRICS (events.event_count AS count(*));
+
+# added from a Paris session, built in UTC: the stored days are UTC days
+statement ok
+ALTER SEMANTIC VIEW tzl_view ADD MATERIALIZATION by_day TIME_ZONE = 'UTC' IN tzl AS DIMENSIONS events.day METRICS events.event_count;
+
+statement ok
+ALTER SEMANTIC VIEW tzl_view REFRESH MATERIALIZATION by_day;
+
+query I
+SELECT time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view);
+----
+UTC
+
+# a row inserted after the build, in UTC days
+statement ok
+INSERT INTO tzl.main.events VALUES (3, '2026-01-02 23:30:00+00');
+
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT usable, not_usable_reason LIKE 'reads the rows inserted into tzl.main.events since%' FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view);
+----
+true	true
+
+query I
+SELECT sql ILIKE '%tzl_view__by_day%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01	1
+2026-01-02	2
+
+endloop
+
+# a Paris session reads the sources
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+query I
+SELECT sql NOT ILIKE '%tzl_view__by_day%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-02	2
+2026-01-03	1
+
+# refreshed from the Paris session: incrementally, in UTC
+statement ok
+ALTER SEMANTIC VIEW tzl_view REFRESH MATERIALIZATION by_day;
+
+query I
+SELECT last_refresh FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view);
+----
+INCREMENTAL
+
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view);
+----
+true	NULL
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01	1
+2026-01-02	2
+
+endloop
+
+# the same definition replaced from the Paris session restores the zone and reattaches the tables
+statement ok
+SET VARIABLE built_tables = (SELECT tables::VARCHAR FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view));
+
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW tzl_view TABLES (events AS tzl.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.day AS CAST(events."timestamp" AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query III
+SELECT time_zone, last_refresh, tables::VARCHAR = getvariable('built_tables') FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_view);
+----
+UTC	INCREMENTAL	true
+
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT * FROM SEMANTIC_VIEW(tzl_view DIMENSIONS events.day METRICS events.event_count) ORDER BY 1;
+----
+2026-01-01	1
+2026-01-02	2
+
+# identity merges: a dependent materialization at (distinct_id, day), resolved through the overrides when reading
+statement ok
+SET TimeZone = 'Europe/Paris';
+
+statement ok
+CREATE TABLE tzl.main.pa_events (uuid VARCHAR, "timestamp" TIMESTAMPTZ, distinct_id VARCHAR, identity_uuid VARCHAR);
+
+statement ok
+CREATE TABLE tzl.main.pa_overrides (distinct_id VARCHAR, identity_uuid VARCHAR, version BIGINT);
+
+statement ok
+CREATE TABLE tzl.main.pa_identities (uuid VARCHAR);
+
+statement ok
+INSERT INTO tzl.main.pa_identities VALUES ('i1'), ('i2');
+
+statement ok
+INSERT INTO tzl.main.pa_events VALUES
+  ('e1', '2026-01-01 23:30:00+00', 'a1', 'i1'),
+  ('e2', '2026-01-02 10:00:00+00', 'a1', 'i1'),
+  ('e3', '2026-01-02 23:30:00+00', 'a2', 'i2');
+
+statement ok
+CREATE SEMANTIC VIEW tzl_id
+  TABLES (
+    events     AS tzl.main.pa_events PRIMARY KEY (uuid),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM tzl.main.pa_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS tzl.main.pa_identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)  REFERENCES overrides,
+    events (identity_key) REFERENCES identities)
+  DIMENSIONS (
+    events.distinct_id  AS events.distinct_id,
+    events.stored_identity AS events.identity_uuid,
+    events.identity_key AS COALESCE(overrides.identity_uuid, events.identity_uuid),
+    events.day          AS CAST(events."timestamp" AS DATE),
+    identities.uuid     AS identities.uuid)
+  METRICS (events.event_count AS count(*));
+
+# built in the Paris session: the stored days are Paris days
+statement ok
+ALTER SEMANTIC VIEW tzl_id ADD MATERIALIZATION by_id_day IN tzl AS DIMENSIONS events.distinct_id, events.stored_identity, events.day METRICS events.event_count;
+
+query I
+SELECT time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_id);
+----
+Europe/Paris
+
+# an override moves a distinct_id to another identity: no refresh needed
+statement ok
+INSERT INTO tzl.main.pa_overrides VALUES ('a2', 'i1', 1);
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN tzl_id);
+----
+true	NULL
+
+query I
+SELECT sql ILIKE '%tzl_id__by_id_day%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tzl_id DIMENSIONS identities.uuid, events.day METRICS events.event_count)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tzl_id DIMENSIONS identities.uuid, events.day METRICS events.event_count) ORDER BY 1, 2;
+----
+i1	2026-01-02	2
+i1	2026-01-03	1
+
+endloop
+
+# a UTC session reads the sources, with the days in UTC
+statement ok
+SET TimeZone = 'UTC';
+
+query I
+SELECT sql NOT ILIKE '%tzl_id__by_id_day%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(tzl_id DIMENSIONS identities.uuid, events.day METRICS events.event_count)');
+----
+true
+
+query III
+SELECT * FROM SEMANTIC_VIEW(tzl_id DIMENSIONS identities.uuid, events.day METRICS events.event_count) ORDER BY 1, 2;
+----
+i1	2026-01-01	1
+i1	2026-01-02	2
