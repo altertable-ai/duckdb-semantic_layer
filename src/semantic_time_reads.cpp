@@ -37,7 +37,7 @@ void CollectReads(const SemanticModel &model, SemanticAnalyzer &analyzer, const 
 	if (ref.Is(SemanticRefKind::MEMBER)) {
 		auto &member = model.members[ref.index];
 		if (member.IsRowLevel()) {
-			if (analyzer.ContainsAggregateOrMetric(*member.resolved)) {
+			if (member.aggregates) {
 				reads.push_back(Read {member.table, string(), true});
 			}
 			CollectReads(model, analyzer, *member.resolved, reads);

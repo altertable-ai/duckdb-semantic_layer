@@ -34,8 +34,26 @@ string SemanticMaterialization::TableName(idx_t block) const {
 	       QuoteIdentifier(state->tables[block]);
 }
 
+//! The time setting the stored values are computed in, when they depend on it (`reason`, in a session with one): the
+//! recorded one, else the definition's TIME_ZONE or the session's, in the session's Calendar
+static unique_ptr<SemanticTimeDependency>
+ResolveTimeDependency(ClientContext &context, const ParsedSemanticMaterialization &parsed, string reason) {
+	auto session = GetSessionTimeSetting(context);
+	if (reason.empty() || session.Empty()) {
+		return nullptr;
+	}
+	auto result = make_uniq<SemanticTimeDependency>();
+	auto &setting = result->setting;
+	setting.time_zone = !parsed.recorded_time_zone.empty() ? parsed.recorded_time_zone
+	                    : !parsed.time_zone.empty()        ? parsed.time_zone
+	                                                       : session.time_zone;
+	setting.calendar = !parsed.recorded_calendar.empty() ? parsed.recorded_calendar : session.calendar;
+	result->reason = std::move(reason);
+	return result;
+}
+
 shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &context, SemanticModel &model,
-                                                                const ParsedSemanticMaterialization &parsed) {
+                                                                ParsedSemanticMaterialization &parsed) {
 	auto what = "Invalid materialization \"" + parsed.name + "\"";
 	SemanticQueryCompiler compiler(model, context);
 	SemanticAnalyzer analyzer(model, context);
@@ -43,6 +61,7 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 	auto result = make_shared_ptr<SemanticMaterialization>();
 	result->name = parsed.name;
 	result->refresh_mode = parsed.refresh_mode;
+	result->warehouse = parsed.warehouse;
 	result->spec.transforms = resolved.transforms;
 	// dimensions first: they are the first columns of every block table
 	for (auto kind : {SemanticMemberKind::DIMENSION, SemanticMemberKind::METRIC}) {
@@ -121,6 +140,9 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		}
 		result->blocks.push_back(std::move(block));
 	}
+	for (idx_t b = 0; b < result->blocks.size(); b++) {
+		result->blocks[b].time_buckets = SemanticStoredTimeBuckets(model, *result, b);
+	}
 	// incremental maintenance: every block must read plain many-to-one joins of DuckLake tables, row by row
 	result->incremental = result->incremental_reason.empty();
 	auto unsupported = [&](const string &reason) {
@@ -158,26 +180,34 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 		throw BinderException("%s: materializations cannot be stored in the %s database", what,
 		                      catalog->GetName().GetIdentifierName());
 	}
-	auto type = catalog->GetCatalogType();
-	if (type != "duckdb" && type != "ducklake") {
+	if (!SemanticStoresMaterializations(*catalog)) {
 		throw BinderException("%s: materializations are stored in DuckDB "
 		                      "databases or DuckLake catalogs, not in "
 		                      "\"%s\" (%s)",
-		                      what, catalog->GetName().GetIdentifierName(), type);
+		                      what, catalog->GetName().GetIdentifierName(), catalog->GetCatalogType());
 	}
 	result->storage_catalog = catalog->GetName().GetIdentifierName();
 	result->storage_schema = parsed.storage_schema.empty() ? SEMANTIC_MATERIALIZATION_SCHEMA : parsed.storage_schema;
 	// the fingerprint: the queries that build the tables (same queries, same content at the same snapshots)
 	string queries;
+	string time_zone_reason;
 	for (idx_t b = 0; b < result->blocks.size(); b++) {
 		auto &block = result->blocks[b];
-		queries += compiler
-		               .CompileStates(result->spec, b,
-		                              [&](idx_t atom, const FunctionExpression &compiled) {
-			                              return SemanticStateExpressions(block.atoms[atom], compiled);
-		                              })
-		               ->ToString();
+		auto states = compiler.CompileStates(result->spec, b, [&](idx_t atom, const FunctionExpression &compiled) {
+			return SemanticStateExpressions(block.atoms[atom], compiled);
+		});
+		queries += states->ToString();
 		queries += ";";
+		if (time_zone_reason.empty()) {
+			time_zone_reason = FindTimeZoneDependency(context, *states);
+		}
+	}
+	result->time_dependency = ResolveTimeDependency(context, parsed, std::move(time_zone_reason));
+	if (result->time_dependency) {
+		auto &setting = result->time_dependency->setting;
+		queries += "TimeZone=" + setting.time_zone + ";Calendar=" + setting.calendar + ";";
+		parsed.recorded_time_zone = setting.time_zone;
+		parsed.recorded_calendar = setting.calendar;
 	}
 	result->fingerprint = StringUtil::Format("%016llx", static_cast<uint64_t>(Hash(queries.c_str(), queries.size())));
 	result->state = make_shared_ptr<SemanticMaterializationState>();
@@ -191,8 +221,18 @@ void PlanSemanticMaterializations(ClientContext &context, SemanticModel &model) 
 			throw BinderException("Invalid semantic view \"%s\": duplicate materialization \"%s\"", model.Name().name,
 			                      parsed.name);
 		}
-		model.materializations.push_back(PlanSemanticMaterialization(context, model, parsed));
+		auto materialization = PlanSemanticMaterialization(context, model, parsed);
+		model.materializations.push_back(std::move(materialization));
 	}
+}
+
+shared_ptr<SemanticMaterialization> FindMaterialization(const SemanticModel &model, const string &name) {
+	for (auto &materialization : model.materializations) {
+		if (StringUtil::CIEquals(materialization->name, name)) {
+			return materialization;
+		}
+	}
+	return nullptr;
 }
 
 void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previous) {
@@ -208,14 +248,40 @@ void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previ
 	}
 }
 
-bool SameMaterializationStorage(const SemanticMaterialization &a, const SemanticMaterialization &b) {
-	if (a.state == b.state) {
-		return true;
+static bool SameNames(const vector<string> &a, const vector<string> &b) {
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const string &x, const string &y) {
+		       return StringUtil::CIEquals(x, y);
+	       });
+}
+
+bool SemanticMaterialization::SameSettings(const SemanticMaterialization &other) const {
+	return refresh_mode == other.refresh_mode && StringUtil::CIEquals(warehouse, other.warehouse) &&
+	       SameNames(dimension_names, other.dimension_names) && SameNames(metric_names, other.metric_names);
+}
+
+string SemanticMaterializationChangeToString(SemanticMaterializationChange change) {
+	switch (change) {
+	case SemanticMaterializationChange::ADDED:
+		return "ADDED";
+	case SemanticMaterializationChange::UNCHANGED:
+		return "UNCHANGED";
+	case SemanticMaterializationChange::REDEFINED:
+	case SemanticMaterializationChange::REBUILT:
+		return "REPLACED";
 	}
-	lock_guard<mutex> guard_a(a.state->lock);
-	lock_guard<mutex> guard_b(b.state->lock);
-	return !a.state->tables.empty() && StringUtil::CIEquals(a.state->catalog, b.state->catalog) &&
-	       StringUtil::CIEquals(a.state->schema, b.state->schema) && a.state->tables == b.state->tables;
+	throw InternalException("unknown SemanticMaterializationChange");
+}
+
+SemanticMaterializationChange ClassifyMaterializationChange(optional_ptr<const SemanticMaterialization> previous,
+                                                            const SemanticMaterialization &next) {
+	if (!previous) {
+		return SemanticMaterializationChange::ADDED;
+	}
+	if (previous->state != next.state) {
+		return SemanticMaterializationChange::REBUILT;
+	}
+	return previous->SameSettings(next) ? SemanticMaterializationChange::UNCHANGED
+	                                    : SemanticMaterializationChange::REDEFINED;
 }
 
 //===--------------------------------------------------------------------===//
@@ -393,6 +459,22 @@ SemanticMaterializationStatus GetMaterializationStatus(ClientContext &context, c
 		if (!state.built) {
 			status.reason = "it has not been built yet (refresh it)";
 			return status;
+		}
+		// the stored values are computed in the recorded setting: a session with another one reads the sources
+		if (materialization.time_dependency) {
+			auto session = GetSessionTimeSetting(context);
+			auto &dependency = *materialization.time_dependency;
+			auto &recorded = dependency.setting;
+			if (!StringUtil::CIEquals(session.time_zone, recorded.time_zone)) {
+				status.reason = "it stores values computed in time zone " + recorded.time_zone + " (" +
+				                dependency.reason + "); this session's TimeZone is " + session.time_zone;
+				return status;
+			}
+			if (!StringUtil::CIEquals(session.calendar, recorded.calendar)) {
+				status.reason = "it stores values computed with calendar " + recorded.calendar + " (" +
+				                dependency.reason + "); this session's Calendar is " + session.calendar;
+				return status;
+			}
 		}
 		watermark = state.watermark;
 		stored_watermark = state.stored_watermark;

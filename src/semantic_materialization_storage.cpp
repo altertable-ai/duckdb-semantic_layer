@@ -10,6 +10,7 @@
 #include "duckdb/common/to_string.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "semantic_catalog_lookup.hpp"
+#include "semantic_change_tracking.hpp"
 #include "semantic_definition_exception.hpp"
 #include "semantic_lowering.hpp"
 
@@ -167,6 +168,17 @@ string ReadStoredStamp(ClientContext &context, const string &catalog, const stri
 	return string();
 }
 
+//! The definition `model` gives a materialization, as recorded in its metadata row
+static Value RecordedDefinition(const SemanticModel &model, const string &name) {
+	ParsedSemanticMaterializationPayload payload;
+	for (auto &parsed : model.definition->materializations) {
+		if (StringUtil::CIEquals(parsed.name, name)) {
+			payload.materialization = parsed.Copy();
+		}
+	}
+	return SemanticLowering::Encode(payload);
+}
+
 //! Writes the whole metadata row of a materialization (in the transaction that built it)
 void WriteMetadata(Connection &connection, const SemanticModel &model, const SemanticMaterialization &materialization,
                    const SemanticMaterializationState &state, const map<string, idx_t> &watermark,
@@ -177,12 +189,6 @@ void WriteMetadata(Connection &connection, const SemanticModel &model, const Sem
 	RunStorageSQL(connection, "CREATE TABLE IF NOT EXISTS " + table + " (" + METADATA_COLUMNS + ")");
 	RunPrepared(connection, "DELETE FROM " + table + " WHERE " + METADATA_KEY,
 	            MetadataKey(state.owner, materialization.name));
-	ParsedSemanticMaterializationPayload payload;
-	for (auto &parsed : model.definition->materializations) {
-		if (StringUtil::CIEquals(parsed.name, materialization.name)) {
-			payload.materialization = parsed.Copy();
-		}
-	}
 	vector<Value> catalogs;
 	vector<Value> snapshots;
 	for (auto &entry : watermark) {
@@ -190,7 +196,7 @@ void WriteMetadata(Connection &connection, const SemanticModel &model, const Sem
 		snapshots.push_back(Value::UBIGINT(entry.second));
 	}
 	auto values = MetadataKey(state.owner, materialization.name);
-	values.push_back(SemanticLowering::Encode(payload));
+	values.push_back(RecordedDefinition(model, materialization.name));
 	values.emplace_back(materialization.fingerprint);
 	values.emplace_back(state.schema);
 	values.push_back(StringList(state.tables));
@@ -227,6 +233,27 @@ void UpdateMetadata(Connection &connection, const SemanticMaterialization &mater
 	                METADATA_KEY,
 	            values);
 	StampMaterializationTables(connection, materialization, watermark);
+}
+
+void UpdateStoredDefinition(Connection &connection, const SemanticModel &model,
+                            const SemanticMaterialization &materialization) {
+	string catalog;
+	SemanticQualifiedName owner;
+	{
+		lock_guard<mutex> guard(materialization.state->lock);
+		if (materialization.state->tables.empty()) {
+			// never stored
+			return;
+		}
+		catalog = materialization.state->catalog;
+		owner = materialization.state->owner;
+	}
+	if (!HasMetadata(*connection.context, catalog)) {
+		return;
+	}
+	auto values = MetadataKey(owner, materialization.name);
+	values.push_back(RecordedDefinition(model, materialization.name));
+	RunPrepared(connection, "UPDATE " + MetadataTable(catalog) + " SET definition = $5 WHERE " + METADATA_KEY, values);
 }
 
 bool HasMetadata(ClientContext &context, const string &catalog_name) {
@@ -428,8 +455,7 @@ vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientCont
 			continue;
 		}
 		auto &catalog = database->GetCatalog();
-		auto type = catalog.GetCatalogType();
-		if (type != "duckdb" && type != "ducklake") {
+		if (!SemanticStoresMaterializations(catalog)) {
 			continue;
 		}
 		for (auto &record :

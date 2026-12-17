@@ -21,6 +21,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "semantic_change_tracking.hpp"
 #include "semantic_query_compiler.hpp"
+#include "semantic_time_buckets.hpp"
+#include "semantic_time_zone.hpp"
 
 namespace duckdb {
 
@@ -79,6 +81,9 @@ struct SemanticMaterializedBlock {
 	set<idx_t> nested_tables;
 	vector<SemanticChildDependency> children;
 	bool dependencies_complete = true;
+	//! Its stored dimensions that are time buckets (SemanticTimeBucket), in dimension order: its builds cluster its
+	//! rows by one, and reads serve range filters and coarser buckets from them
+	vector<SemanticTimeBucket> time_buckets;
 
 	SemanticMaterializedBlock() = default;
 	SemanticMaterializedBlock(const SemanticMaterializedBlock &) = delete;
@@ -91,6 +96,18 @@ struct SemanticMaterializedBlock {
 		auto result = tables;
 		result.insert(nested_tables.begin(), nested_tables.end());
 		return result;
+	}
+
+	//! The stored dimension its builds cluster its rows by, so that a filter on it (a range read, see
+	//! semantic_time_buckets.hpp) skips the files and row groups outside its values: the first stored time bucket in
+	//! UTC, else the first in another zone; invalid without one
+	optional_idx SortDimension() const {
+		for (auto &bucket : time_buckets) {
+			if (bucket.IsUtc()) {
+				return bucket.dimension;
+			}
+		}
+		return time_buckets.empty() ? optional_idx() : optional_idx(time_buckets[0].dimension);
 	}
 };
 
@@ -119,13 +136,20 @@ struct SemanticMaterializationState {
 	//! Outcome of the last refresh
 	string last_refresh;
 	string last_refresh_detail;
+	//! What the last ADD [OR REPLACE] MATERIALIZATION of this instance did (see SemanticMaterializationChange; empty:
+	//! none since the view was created)
+	string last_change;
 };
 
-//! A materialization of a semantic view: its definition, analyzed against the model (immutable), and its state
+//! A materialization of a semantic view: its definition, analyzed against the model (immutable), and its state. Its
+//! definition is what its tables hold (`fingerprint`, `storage_catalog`, `storage_schema`: see
+//! AdoptMaterializationStates) and its settings, only recorded (see SameSettings).
 class SemanticMaterialization {
 public:
 	string name;
 	SemanticRefreshMode refresh_mode;
+	//! WAREHOUSE (accepted for compatibility, unused)
+	string warehouse;
 	//! The grain: the materialization's dimensions (resolved) and the query spec it materializes (dims + metrics)
 	SemanticQuerySpec spec;
 	idx_t dimension_count;
@@ -141,20 +165,45 @@ public:
 	//! What its tables hold (a hash of the queries building them): stored tables with the same fingerprint, at a
 	//! known watermark, can be reattached as they are
 	string fingerprint;
+	//! How its stored values depend on the time setting (the recorded one, see
+	//! ParsedSemanticMaterialization::recorded_time_zone), or null when they do not
+	unique_ptr<SemanticTimeDependency> time_dependency;
 
 	shared_ptr<SemanticMaterializationState> state;
 
 	//! The fully qualified physical table of block `block`
 	string TableName(idx_t block) const;
+	//! Whether `other` has the same settings: what its definition records besides what its tables hold (refresh mode,
+	//! warehouse, dimension and aggregate names, compared case-insensitively)
+	bool SameSettings(const SemanticMaterialization &other) const;
 };
 
 //! Analyzes the materializations of a model's definition (called while building the model)
 void PlanSemanticMaterializations(ClientContext &context, SemanticModel &model);
+//! The materialization of `model` named `name` (case-insensitive), or null
+shared_ptr<SemanticMaterialization> FindMaterialization(const SemanticModel &model, const string &name);
 
-//! Reuses the state of the materializations `previous` already had (same name and definition), so that ALTERs keep them
+//! Reuses the state of the materializations `previous` already had (same name, same stored rows: fingerprint and
+//! storage), so that ALTERs keep their tables
 void AdoptMaterializationStates(SemanticModel &model, const SemanticModel &previous);
-//! Whether two materializations are stored in the same tables
-bool SameMaterializationStorage(const SemanticMaterialization &a, const SemanticMaterialization &b);
+
+//! What a new definition of a materialization does to it
+enum class SemanticMaterializationChange : uint8_t {
+	//! not defined before: built
+	ADDED,
+	//! the same stored rows and settings: kept as it is
+	UNCHANGED,
+	//! the same stored rows with other settings: its definition is recorded, its tables kept
+	REDEFINED,
+	//! other stored rows: built, and the previous tables dropped
+	REBUILT
+};
+//! ADDED, UNCHANGED or REPLACED (REDEFINED and REBUILT)
+string SemanticMaterializationChangeToString(SemanticMaterializationChange change);
+//! The change from `previous` (the materialization of the same name before, if any) to `next`, after
+//! AdoptMaterializationStates
+SemanticMaterializationChange ClassifyMaterializationChange(optional_ptr<const SemanticMaterialization> previous,
+                                                            const SemanticMaterialization &next);
 
 //! A materialization stored for a semantic view, as recorded in its database's metadata
 struct SemanticStoredMaterialization {
@@ -171,13 +220,24 @@ struct SemanticStoredMaterialization {
 //! tables are dropped once the view is created).
 vector<SemanticStoredMaterialization> RestoreSemanticMaterializations(ClientContext &context, SemanticModel &model,
                                                                       optional_ptr<const SemanticModel> existing);
-//! Stages storage changes before publishing a DDL registry transition. The placeholder is changed after all
-//! storage operations have succeeded, and before their transactions commit.
-void ApplySemanticMaterializationChange(ClientContext &context, const shared_ptr<SemanticModel> &before,
-                                        const shared_ptr<SemanticModel> &after,
-                                        const vector<shared_ptr<SemanticMaterialization>> &added,
-                                        const vector<SemanticStoredMaterialization> &obsolete,
-                                        const std::function<void()> &placeholder);
+//! Storage changes of a DDL registry transition from `before` to `after` (null: none), staged before it is
+//! published: the placeholder is changed after all storage operations have succeeded, and before their transactions
+//! commit. Each database's changes commit in their own transaction, those of the databases where materializations are
+//! built first: a failure between two commits leaves the previous tables in place. In-flight refreshes of states
+//! `after` does not share are retired.
+//!
+//! CREATE: the materializations of `after` were restored from the stored records (RestoreSemanticMaterializations),
+//! which are the truth: only `obsolete` is dropped. Nothing else is written, so that read-only storage can be
+//! reattached, also after another instance replaced a materialization of the previous definition.
+void ApplyRestoredMaterializations(ClientContext &context, const shared_ptr<SemanticModel> &before,
+                                   const shared_ptr<SemanticModel> &after,
+                                   const vector<SemanticStoredMaterialization> &obsolete,
+                                   const std::function<void()> &placeholder);
+//! ALTER and DROP: `after` is `before` edited (null: dropped). Drops the materializations whose state it does not
+//! share, builds the added and rebuilt ones, records the definition of the redefined ones (see
+//! ClassifyMaterializationChange) and follows a rename.
+void ApplyEditedMaterializations(ClientContext &context, const shared_ptr<SemanticModel> &before,
+                                 const shared_ptr<SemanticModel> &after, const std::function<void()> &placeholder);
 
 //! Brings a materialization up to date; returns a description of what was done
 string RefreshSemanticMaterialization(ClientContext &context, const SemanticModel &model,
@@ -223,12 +283,24 @@ private:
 	//! The materialization's status, checked once per query
 	const SemanticMaterializationStatus &Status(const SemanticMaterialization &materialization);
 	//! The first read `match` (materialization, block index, its stored dimensions as `block` reads them) finds in a
-	//! stored block of `home` and `using_relationships` whose rows are fresh
+	//! stored block of `home` and `using_relationships` whose rows are fresh, of stored aggregates only; else the
+	//! first deriving some
 	template <class FUNC>
 	unique_ptr<SemanticMaterializedRead> FirstRead(idx_t home, const vector<idx_t> &using_relationships,
 	                                               const SemanticBlockKey &block, FUNC match);
-	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail)
-	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias);
+	//! The instants the rows read from block `block` hold in the column of its time bucket `bucket`: bounded by the
+	//! statistics of their stored bucket column, and of the column's table for the rows inserted since
+	//! (SemanticMaterializationTail); not known (infinite) when they are not
+	SemanticInstantRange StoredInstants(const SemanticMaterialization &materialization, idx_t block,
+	                                    const SemanticTimeBucket &bucket);
+	//! The time buckets of block `block` as a query with the conjuncts `expanded_conjuncts` (which must outlive them)
+	//! reads them
+	unique_ptr<SemanticStoredTimes> StoredTimes(const SemanticMaterialization &materialization, idx_t block,
+	                                            const vector<unique_ptr<ParsedExpression>> &expanded_conjuncts);
+	//! The stored rows of block `block` (with the states of the rows inserted since, see SemanticMaterializationTail).
+	//! With `range`, those of its whole buckets, and the states of the rows of its partial buckets from the sources.
+	unique_ptr<TableRef> StoredRows(const SemanticMaterialization &materialization, idx_t block, const string &alias,
+	                                optional_ptr<const SemanticTimeRange> range = nullptr);
 
 	ClientContext &context;
 	const SemanticModel &model;

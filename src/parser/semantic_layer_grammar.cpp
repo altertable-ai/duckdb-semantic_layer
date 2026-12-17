@@ -203,12 +203,14 @@ const char *const SEMANTIC_VIEW_RULES[] = {
 
     // Materializations: the body is a flat SEMANTIC_VIEW(...) item list
     // (DIMENSIONS ... METRICS ...)
-    "SemanticAlterAddMaterialization <- 'ADD' 'MATERIALIZATION' IfNotExists? "
+    "SemanticAlterAddMaterialization <- 'ADD' ('OR' 'REPLACE')? 'MATERIALIZATION' IfNotExists? "
     "ColId SemanticMaterializationOption* "
     "'AS' SemanticQueryPiece*",
     "SemanticMaterializationOption <- SemanticMaterializationWarehouse / "
     "SemanticMaterializationRefreshMode / "
+    "SemanticMaterializationTimeZone / "
     "SemanticMaterializationStorage",
+    "SemanticMaterializationTimeZone <- 'TIME_ZONE' '=' StringLiteral",
     "SemanticMaterializationStorage <- 'IN' QualifiedName",
     "SemanticMaterializationWarehouse <- 'WAREHOUSE' '=' ColId",
     "SemanticMaterializationRefreshMode <- 'REFRESH_MODE' '=' "
@@ -768,14 +770,21 @@ SemanticRefreshMode RefreshMode(const string &keyword) {
 	return SemanticRefreshMode::AUTO;
 }
 
-// 'ADD' 'MATERIALIZATION' IfNotExists? ColId SemanticMaterializationOption*
+// 'ADD' ('OR' 'REPLACE')? 'MATERIALIZATION' IfNotExists? ColId SemanticMaterializationOption*
 // 'AS' SemanticQueryPiece*
+// SemanticMaterializationOption: 'WAREHOUSE' '=' ColId / 'REFRESH_MODE' '=' mode / 'TIME_ZONE' '=' StringLiteral /
+// 'IN' QualifiedName
 unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer, ParseResult &action,
                                                      const SemanticQualifiedName &view, bool if_exists) {
 	auto &list = List(action);
+	auto or_replace = Present(list, 1);
+	auto if_not_exists = Present(list, 3);
+	if (or_replace && if_not_exists) {
+		throw ParserException("ADD OR REPLACE MATERIALIZATION cannot be combined with IF NOT EXISTS");
+	}
 	ParsedSemanticMaterialization materialization;
-	materialization.name = transformer.Transform<string>(list, 3);
-	for (auto &option_node : Repeated(list.GetChild(4))) {
+	materialization.name = transformer.Transform<string>(list, 4);
+	for (auto &option_node : Repeated(list.GetChild(5))) {
 		auto &option = Choice(option_node);
 		if (Is(option, "SemanticMaterializationWarehouse")) {
 			// 'WAREHOUSE' '=' ColId
@@ -790,6 +799,9 @@ unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer
 			bool has_schema = !storage.schema.empty();
 			materialization.storage_catalog = has_schema ? storage.schema : storage.name;
 			materialization.storage_schema = has_schema ? storage.name : string();
+		} else if (Is(option, "SemanticMaterializationTimeZone")) {
+			// 'TIME_ZONE' '=' StringLiteral
+			materialization.time_zone = transformer.Transform<string>(List(option).GetChild(2));
 		} else {
 			// 'REFRESH_MODE' '=' ('AUTO' / 'FULL' / 'INCREMENTAL')
 			materialization.refresh_mode = RefreshMode(Keyword(List(option).GetChild(2)));
@@ -797,7 +809,7 @@ unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer
 	}
 	ParsedSemanticQuery body;
 	body.view = view;
-	TransformQueryPieces(transformer, list.GetChild(6), body);
+	TransformQueryPieces(transformer, list.GetChild(7), body);
 	if (body.where) {
 		throw ParserException("ADD MATERIALIZATION does not accept a WHERE clause");
 	}
@@ -807,8 +819,11 @@ unique_ptr<SQLStatement> TransformAddMaterialization(PEGTransformer &transformer
 		}
 	}
 	materialization.items = std::move(body.items);
+	auto on_conflict = or_replace      ? OnCreateConflict::REPLACE_ON_CONFLICT
+	                   : if_not_exists ? OnCreateConflict::IGNORE_ON_CONFLICT
+	                                   : OnCreateConflict::ERROR_ON_CONFLICT;
 	return SemanticLowering::SelectAll(
-	    SemanticLowering::AddMaterialization(view, if_exists, materialization, Present(list, 2)));
+	    SemanticLowering::AddMaterialization(view, if_exists, materialization, on_conflict));
 }
 
 // 'ALTER' 'SEMANTIC' 'VIEW' IfExists? QualifiedName SemanticAlterAction

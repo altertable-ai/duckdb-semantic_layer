@@ -60,11 +60,11 @@ unique_ptr<TableRef> SemanticLowering::SetMaxStaleness(const SemanticQualifiedNa
 
 unique_ptr<TableRef> SemanticLowering::AddMaterialization(const SemanticQualifiedName &name, bool if_exists,
                                                           const ParsedSemanticMaterialization &materialization,
-                                                          bool if_not_exists) {
+                                                          OnCreateConflict on_conflict) {
 	ParsedSemanticMaterializationPayload payload;
 	payload.materialization = materialization.Copy();
 	return Call(SEMANTIC_VIEW_ADD_MATERIALIZATION_FUNCTION,
-	            NameValues(name, {Value::BOOLEAN(if_exists), Encode(payload), Value::BOOLEAN(if_not_exists)}));
+	            NameValues(name, {Value::BOOLEAN(if_exists), Encode(payload), Value(EnumUtil::ToString(on_conflict))}));
 }
 
 unique_ptr<TableRef> SemanticLowering::DropMaterialization(const SemanticQualifiedName &name, bool if_exists,

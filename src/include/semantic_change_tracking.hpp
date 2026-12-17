@@ -19,6 +19,11 @@
 
 namespace duckdb {
 
+//! Whether `catalog` is a DuckLake catalog: its tables are change-tracked
+bool SemanticIsDuckLakeCatalog(Catalog &catalog);
+//! Whether materializations can be stored in `catalog`: a DuckDB database or a DuckLake catalog
+bool SemanticStoresMaterializations(Catalog &catalog);
+
 //! A physical source table and how its changes can be tracked
 struct SemanticSourceTable {
 	//! DuckLake catalog (empty: untracked) and the table within it

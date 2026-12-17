@@ -20,6 +20,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "semantic_analysis.hpp"
+#include "semantic_ast_helpers.hpp"
 #include "semantic_cumulative.hpp"
 #include "semantic_definition_exception.hpp"
 #include "semantic_offsets.hpp"
@@ -560,8 +561,7 @@ public:
 				throw SemanticDefinitionException("%s: %s() cannot be used inside an aggregate", what, name);
 			}
 			// the marker carries the metric only: these would be dropped
-			if (call.Distinct() || call.Filter() || (call.OrderBy() && !call.OrderBy()->orders.empty()) ||
-			    call.ExportState()) {
+			if (call.Distinct() || call.Filter() || HasOrderBy(call) || call.ExportState()) {
 				throw SemanticDefinitionException(
 				    "%s: %s() does not take FILTER, DISTINCT or ORDER BY; write them on the aggregate inside it: "
 				    "%s(SUM(x) FILTER (WHERE ...), ...), or filter a metric with %s(AGG(<metric>) FILTER (WHERE ...), "
@@ -600,8 +600,8 @@ private:
 			throw SemanticDefinitionException("%s: AGG() cannot be used inside an aggregate", what);
 		}
 		auto &arguments = call.GetArgumentsMutable();
-		if (arguments.size() != 1 || !ArgumentName(arguments[0]).empty() || call.Distinct() ||
-		    (call.OrderBy() && !call.OrderBy()->orders.empty()) || call.ExportState()) {
+		if (arguments.size() != 1 || !ArgumentName(arguments[0]).empty() || call.Distinct() || HasOrderBy(call) ||
+		    call.ExportState()) {
 			throw SemanticDefinitionException("%s: AGG() takes exactly one metric", what);
 		}
 		auto &metric = arguments[0].GetExpressionMutable();

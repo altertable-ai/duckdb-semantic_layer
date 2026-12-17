@@ -33,7 +33,8 @@ static constexpr const char *SEMANTIC_VIEW_RENAME_FUNCTION = "__semantic_view_re
 static constexpr const char *SEMANTIC_VIEW_SET_COMMENT_FUNCTION = "__semantic_view_set_comment";
 //! (catalog, schema, name, if_exists BOOLEAN, seconds BIGINT - NULL unsets it)
 static constexpr const char *SEMANTIC_VIEW_SET_MAX_STALENESS_FUNCTION = "__semantic_view_set_max_staleness";
-//! (catalog, schema, name, if_exists BOOLEAN, materialization BLOB, if_not_exists BOOLEAN)
+//! (catalog, schema, name, if_exists BOOLEAN, materialization BLOB, on_conflict VARCHAR - an OnCreateConflict:
+//! ERROR_ON_CONFLICT, IGNORE_ON_CONFLICT for IF NOT EXISTS, REPLACE_ON_CONFLICT for ADD OR REPLACE)
 static constexpr const char *SEMANTIC_VIEW_ADD_MATERIALIZATION_FUNCTION = "__semantic_view_add_materialization";
 //! (catalog, schema, name, if_exists BOOLEAN, materialization VARCHAR, materialization_if_exists BOOLEAN)
 static constexpr const char *SEMANTIC_VIEW_DROP_MATERIALIZATION_FUNCTION = "__semantic_view_drop_materialization";
@@ -61,7 +62,7 @@ struct SemanticLowering {
 	                                            const Value &seconds);
 	static unique_ptr<TableRef> AddMaterialization(const SemanticQualifiedName &name, bool if_exists,
 	                                               const ParsedSemanticMaterialization &materialization,
-	                                               bool if_not_exists);
+	                                               OnCreateConflict on_conflict);
 	static unique_ptr<TableRef> DropMaterialization(const SemanticQualifiedName &name, bool if_exists,
 	                                                const string &materialization, bool materialization_if_exists);
 	static unique_ptr<TableRef> RefreshMaterialization(const SemanticQualifiedName &name, bool if_exists,

@@ -24,9 +24,10 @@ inline string QuoteIdentifier(const string &identifier) {
 static constexpr const char *SEMANTIC_MATERIALIZATION_SCHEMA = "__semantic_materializations";
 static constexpr const char *SEMANTIC_MATERIALIZATION_METADATA = "__sv_materializations";
 
-//! Analyzes one materialization of `model`
+//! Analyzes one materialization of `model`, recording in `parsed` the time setting its stored values are computed in
+//! (ParsedSemanticMaterialization::recorded_time_zone)
 shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &context, SemanticModel &model,
-                                                                const ParsedSemanticMaterialization &parsed);
+                                                                ParsedSemanticMaterialization &parsed);
 
 //! The state kind of an aggregate call (resolved) with result type `type`
 SemanticAggregateKind ClassifySemanticAggregate(const ParsedExpression &expr, const LogicalType &type);
@@ -39,6 +40,9 @@ unique_ptr<ParsedExpression> SemanticRollupExpression(const SemanticMaterialized
 //! which must give the aggregate over no rows: 0 for a count). Null when that value is not known (an opaque aggregate
 //! that is neither a count nor NULL over no rows).
 unique_ptr<ParsedExpression> SemanticGroupValueExpression(const SemanticMaterializedAtom &atom, const string &alias);
+//! The stored dimensions of block `b` that are time buckets (SemanticMaterializedBlock::time_buckets)
+vector<SemanticTimeBucket> SemanticStoredTimeBuckets(const SemanticModel &model,
+                                                     const SemanticMaterialization &materialization, idx_t b);
 //! One current classification of every logical source read by a materialization.
 struct SemanticMaterializationSources {
 	SemanticMaterializationSources(ClientContext &context, const SemanticModel &model,

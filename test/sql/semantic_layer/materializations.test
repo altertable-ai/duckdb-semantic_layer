@@ -372,3 +372,47 @@ query I
 SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(daily DIMENSIONS o.amt METRICS o.rev)');
 ----
 false
+
+# a materialization storing every aggregate is read before one deriving some, whichever was added first
+statement ok
+CREATE SEMANTIC VIEW buyers
+  TABLES (o AS orders PRIMARY KEY (id))
+  DIMENSIONS (o.day AS o.day, o.customer AS o.customer_id)
+  METRICS (o.order_count AS count(*), o.customers AS count(DISTINCT o.customer_id));
+
+statement ok
+ALTER SEMANTIC VIEW buyers SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW buyers ADD MATERIALIZATION by_customer AS DIMENSIONS o.day, o.customer METRICS o.order_count;
+
+statement ok
+ALTER SEMANTIC VIEW buyers ADD MATERIALIZATION by_day AS DIMENSIONS o.day METRICS o.customers;
+
+statement ok
+ALTER SEMANTIC VIEW buyers ADD MATERIALIZATION by_day_customer AS DIMENSIONS o.day, o.customer METRICS o.order_count;
+
+query II
+SELECT sql ILIKE '%buyers__by_day__%', sql ILIKE '%buyers__by_customer__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(buyers DIMENSIONS o.day METRICS o.customers)');
+----
+true	false
+
+# without it, the first one deriving them
+query II
+SELECT sql ILIKE '%buyers__by_customer__%', sql ILIKE '%buyers__by_day_customer__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(buyers METRICS o.customers)');
+----
+true	false
+
+query II
+SELECT * FROM SEMANTIC_VIEW(buyers DIMENSIONS o.day METRICS o.customers) ORDER BY 1;
+----
+2024-01-01	2
+2024-01-02	1
+2024-02-01	1
+2024-02-02	1
+2024-02-03	1
+
+query I
+SELECT * FROM SEMANTIC_VIEW(buyers METRICS o.customers);
+----
+5

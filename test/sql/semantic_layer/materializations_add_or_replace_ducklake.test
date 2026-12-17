@@ -1,0 +1,406 @@
+# name: test/sql/semantic_layer/materializations_add_or_replace_ducklake.test
+# description: ADD OR REPLACE MATERIALIZATION over DuckLake: a job re-applying an unchanged definition every run keeps refreshing incrementally, a changed one is rebuilt, and other connections and instances never read tables of another definition
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/add_or_replace.ducklake' AS lake (DATA_PATH '{TEST_DIR}/add_or_replace_data');
+
+statement ok
+CREATE TABLE lake.main.events (uuid VARCHAR, ts TIMESTAMP, distinct_id VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO lake.main.events VALUES
+  ('e1', '2026-01-01 10:00:00', 'd1', 10),
+  ('e2', '2026-01-01 11:00:00', 'd2', 20),
+  ('e3', '2026-01-02 10:00:00', 'd1', 30);
+
+#
+# the job, first run: the view is (re-)created, the materialization added and refreshed
+#
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS lake.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS distinct_id, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id
+     METRICS events.event_count, min(events.ts) AS first_event_at, max(events.ts) AS last_event_at;
+----
+Materialization successfully added.
+
+query I
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+----
+Materialization m is up to date.
+
+statement ok
+CREATE TABLE lake.main.saved AS SELECT tables FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+
+#
+# the next runs: the same definition, after new events. The stored tables are kept and refreshed incrementally.
+#
+loop run 0 2
+
+statement ok
+INSERT INTO lake.main.events VALUES ('n{run}', '2026-01-03 10:00:00', 'd2', 1);
+
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS lake.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS distinct_id, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id
+     METRICS events.event_count, min(events.ts) AS first_event_at, max(events.ts) AS last_event_at;
+----
+Materialization unchanged, statement succeeded.
+
+query III
+SELECT tables = (FROM lake.main.saved), last_change, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	UNCHANGED	true
+
+query I
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m AUTO;
+----
+Materialization m refreshed (INCREMENTAL: 1 group(s) changed).
+
+query IIII
+SELECT tables = (FROM lake.main.saved), last_refresh, last_change, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	INCREMENTAL	UNCHANGED	true
+
+endloop
+
+statement ok
+SET VARIABLE m_table = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATIONS IN v));
+
+query I
+SELECT count(*) FROM query_table(getvariable('m_table'));
+----
+2
+
+query III
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count, max(events.ts) AS last_event_at) ORDER BY 1;
+----
+d1	2	2026-01-02 10:00:00
+d2	3	2026-01-03 10:00:00
+
+#
+# more aggregates (3 -> 6): rebuilt, served, and refreshed incrementally from then on
+#
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS lake.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS distinct_id, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id
+     METRICS events.event_count, min(events.ts) AS first_event_at, max(events.ts) AS last_event_at,
+             sum(events.amount) AS amount, max(events.amount) AS max_amount, arg_max(events.amount, events.ts) AS last_amount;
+----
+Materialization successfully replaced and rebuilt.
+
+query IIII
+SELECT tables = (FROM lake.main.saved), len(metrics), last_change, last_refresh_detail FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	6	REPLACED	initial build
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = '__semantic_materializations' AND table_name LIKE 'v__m__%';
+----
+1
+
+query I
+SELECT sql ILIKE '%lake.__semantic_materializations.v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS arg_max(events.amount, events.ts) AS last_amount)');
+----
+true
+
+query III
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount, arg_max(events.amount, events.ts) AS last_amount) ORDER BY 1;
+----
+d1	40	30
+d2	22	1
+
+statement ok
+DELETE FROM lake.main.saved;
+
+statement ok
+INSERT INTO lake.main.saved SELECT tables FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+
+statement ok
+INSERT INTO lake.main.events VALUES ('e4', '2026-01-04 10:00:00', 'd1', 5);
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id
+     METRICS events.event_count, min(events.ts) AS first_event_at, max(events.ts) AS last_event_at,
+             sum(events.amount) AS amount, max(events.amount) AS max_amount, arg_max(events.amount, events.ts) AS last_amount;
+----
+Materialization unchanged, statement succeeded.
+
+query I
+ALTER SEMANTIC VIEW v REFRESH MATERIALIZATION m;
+----
+Materialization m refreshed (INCREMENTAL: 1 group(s) changed).
+
+query II
+SELECT tables = (FROM lake.main.saved), last_refresh FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	INCREMENTAL
+
+# REFRESH_MODE changed: the stored rows and their snapshot are kept
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m REFRESH_MODE = FULL IN lake
+  AS DIMENSIONS events.distinct_id
+     METRICS events.event_count, min(events.ts) AS first_event_at, max(events.ts) AS last_event_at,
+             sum(events.amount) AS amount, max(events.amount) AS max_amount, arg_max(events.amount, events.ts) AS last_amount;
+----
+Materialization successfully replaced, its stored rows kept.
+
+query IIII
+SELECT tables = (FROM lake.main.saved), refresh_mode, last_refresh, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	FULL	INCREMENTAL	true
+
+# the same definition, spelled differently
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m REFRESH_MODE = FULL IN LAKE
+  AS DIMENSIONS EVENTS.Distinct_Id
+     METRICS Events.Event_Count, MIN(events."ts") AS "First_Event_At", max( events.ts )AS last_event_at,
+             SUM(events.amount) AS amount, MAX(events."amount") AS MAX_AMOUNT, ARG_MAX(events.amount, events.ts) AS last_amount;
+----
+Materialization unchanged, statement succeeded.
+
+query I
+SELECT tables = (FROM lake.main.saved) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true
+
+# a replacement that fails to build keeps the previous materialization serving
+statement error
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(CAST(events.distinct_id AS INTEGER)) AS bad;
+----
+Could not convert string
+
+query IIII
+SELECT tables = (FROM lake.main.saved), refresh_mode, len(metrics), usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true	FULL	6	true
+
+query I
+SELECT sql ILIKE '%lake.__semantic_materializations.v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount)');
+----
+true
+
+# aggregates removed: rebuilt, the removed ones read from the sources
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization successfully replaced and rebuilt.
+
+query III
+SELECT tables = (FROM lake.main.saved), metrics, refresh_mode FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	[events.event_count, amount]	AUTO
+
+query I
+SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS max(events.amount) AS max_amount)');
+----
+false
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount) ORDER BY 1;
+----
+d1	45
+d2	22
+
+# a TIME_ZONE set: the materialization is built in it
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'UTC' IN lake
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization successfully replaced and rebuilt.
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'UTC' IN lake
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization unchanged, statement succeeded.
+
+query I
+SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount)');
+----
+true
+
+#
+# another connection: the definition is shared by the connections of an instance. A transaction older than the
+# replacement does not see the new tables and reads the sources; the next one reads the new materialization.
+#
+query I con2
+SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count)');
+----
+true
+
+statement ok con2
+BEGIN
+
+query II con2
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count) ORDER BY 1;
+----
+d1	3
+d2	3
+
+# a dimension changed (per day), from the first connection
+query I con1
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake
+  AS DIMENSIONS events.distinct_id, events.day METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization successfully replaced and rebuilt.
+
+query II con2
+SELECT usable, not_usable_reason LIKE 'its table % is not visible in this transaction' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	true
+
+query II con2
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count) ORDER BY 1;
+----
+d1	3
+d2	3
+
+query III con2
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id, events.day METRICS events.event_count) ORDER BY 1, 2;
+----
+d1	2026-01-01	1
+d1	2026-01-02	1
+d1	2026-01-04	1
+d2	2026-01-01	1
+d2	2026-01-03	2
+
+statement ok con2
+COMMIT
+
+query II con2
+SELECT dimensions, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+[events.distinct_id, events.day]	true
+
+query I con2
+SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id, events.day METRICS events.event_count)');
+----
+true
+
+query III con2
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id, events.day METRICS events.event_count) ORDER BY 1, 2;
+----
+d1	2026-01-01	1
+d1	2026-01-02	1
+d1	2026-01-04	1
+d2	2026-01-01	1
+d2	2026-01-03	2
+
+#
+# another instance, holding the previous definition in memory, after this one replaced it. Emulated: view w stands
+# for v in the instance replacing the materialization (stored in schema s2); its metadata row is then given to v, and
+# the previous tables of v (in schema s1) dropped. The other instance then reads read-only storage, like query
+# sessions. sqllogictest runs one instance, and a DuckLake whose metadata is a DuckDB file cannot be opened by two
+# processes, so this rewrites the metadata row directly: it follows the layout of __sv_materializations (keyed by
+# view and name).
+#
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake.s1
+  AS DIMENSIONS events.distinct_id METRICS events.event_count;
+----
+Materialization successfully replaced and rebuilt.
+
+statement ok
+CREATE SEMANTIC VIEW w TABLES (events AS lake.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS distinct_id, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query I
+ALTER SEMANTIC VIEW w ADD OR REPLACE MATERIALIZATION m IN lake.s2
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization successfully added.
+
+statement ok
+DELETE FROM lake.__semantic_materializations.__sv_materializations WHERE view_name = 'v';
+
+statement ok
+UPDATE lake.__semantic_materializations.__sv_materializations SET view_name = 'v' WHERE view_name = 'w';
+
+statement ok
+DROP SCHEMA lake.s1 CASCADE;
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/add_or_replace.ducklake' AS lake (DATA_PATH '{TEST_DIR}/add_or_replace_data', READ_ONLY);
+
+# its definition is the previous one: it reads the sources, and does not fail
+query II
+SELECT usable, not_usable_reason LIKE 'its table % is not visible in this transaction' FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+false	true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS events.event_count) ORDER BY 1;
+----
+d1	3
+d2	3
+
+# re-creating the view reattaches the new definition, without writing to the storage
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS lake.main.events PRIMARY KEY (uuid))
+  DIMENSIONS (events.distinct_id AS distinct_id, events.day AS CAST(ts AS DATE))
+  METRICS (events.event_count AS count(*));
+
+query III
+SELECT metrics, storage, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+[events.event_count, amount]	lake.s2	true
+
+query I
+SELECT sql ILIKE '%lake.s2.w__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount)');
+----
+true
+
+query II
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount) ORDER BY 1;
+----
+d1	45
+d2	22
+
+# a replacement needs writable storage; the materialization keeps serving
+statement error
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake.s2
+  AS DIMENSIONS events.distinct_id METRICS events.event_count;
+----
+read-only
+
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m IN lake.s2
+  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
+----
+Materialization unchanged, statement succeeded.
+
+query I
+SELECT usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+true

@@ -164,13 +164,8 @@ unique_ptr<ParsedExpression> SemanticExpressionCompiler::ChildAggregate(const Se
 	for (auto &key : hop.ParentKeys(outer)) {
 		missing.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, std::move(key)));
 	}
-	auto result = make_uniq<CaseExpression>();
-	CaseCheck check;
-	check.when_expr = OrAll(std::move(missing));
-	check.then_expr = make_uniq<ConstantExpression>(Literal::Null());
-	result->CaseChecksMutable().push_back(std::move(check));
-	result->ElseMutable() = MakeScalarSubquery(std::move(node));
-	return std::move(result);
+	return Case(OrAll(std::move(missing)), make_uniq<ConstantExpression>(Literal::Null()),
+	            MakeScalarSubquery(std::move(node)));
 }
 
 unique_ptr<SelectNode> SemanticExpressionCompiler::SourceChildAggregate(const SemanticAtom &atom,

@@ -1,0 +1,155 @@
+# name: test/sql/semantic_layer/materializations_distinct_rollups.test
+# description: count(DISTINCT k) [FILTER (f)] not stored by a materialization, read from its stored dimensions (tables joined back)
+# group: [semantic_layer]
+
+require semantic_layer
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE events (uuid INT, "timestamp" TIMESTAMPTZ, identity_uuid VARCHAR);
+
+statement ok
+INSERT INTO events VALUES
+  (1, '2026-01-01 23:30+00', 'i1'),
+  (2, '2026-01-02 10:00+00', 'i1'),
+  (3, '2026-01-02 10:45+00', 'i1'),
+  (4, '2026-01-02 11:15+00', 'i2'),
+  (5, '2026-01-03 00:10+00', 'i2');
+
+statement ok
+CREATE TABLE identities (uuid VARCHAR, is_identified BOOLEAN);
+
+statement ok
+INSERT INTO identities VALUES ('i1', true), ('i2', false);
+
+statement ok
+CREATE SEMANTIC VIEW dr
+  TABLES (events AS events PRIMARY KEY (uuid), identities AS identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (events (identity_uuid) REFERENCES identities)
+  DIMENSIONS (
+    events.identity_uuid AS events.identity_uuid,
+    events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    events.utc_day AS date_trunc('day', timezone('UTC', events."timestamp")),
+    identities.uuid AS identities.uuid,
+    identities.is_identified AS identities.is_identified)
+  METRICS (
+    events.event_count AS count(*),
+    events.event_ids AS count(DISTINCT events.uuid),
+    events.people AS count(DISTINCT identities.uuid),
+    events.identified_people AS count(DISTINCT identities.uuid) FILTER (WHERE identities.is_identified));
+
+statement ok
+ALTER SEMANTIC VIEW dr SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW dr ADD MATERIALIZATION by_hour
+  AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count;
+
+# the distinct counts are computed from the stored identities, which are not stored states
+query I
+SELECT sql ILIKE '%dr__by_hour%' AND sql ILIKE '%count(DISTINCT%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%dr__by_hour%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS identities.is_identified METRICS events.people, events.identified_people)');
+----
+true
+
+# the event ids are not computable from the stored dimensions: the sources are read
+query I
+SELECT sql ILIKE '%dr__by_hour%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS events.utc_day METRICS events.event_ids)');
+----
+false
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
+----
+2026-01-01 00:00:00	1
+2026-01-02 00:00:00	2
+2026-01-03 00:00:00	1
+
+query III
+SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS identities.is_identified METRICS events.people, events.identified_people) ORDER BY 1;
+----
+false	1	0
+true	1	1
+
+query II
+SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS events.utc_day METRICS events.event_ids) ORDER BY 1;
+----
+2026-01-01 00:00:00	1
+2026-01-02 00:00:00	3
+2026-01-03 00:00:00	1
+
+# no grouping, and a WHERE on a stored dimension
+query III
+SELECT * FROM SEMANTIC_VIEW(dr METRICS events.people, events.identified_people, events.event_count);
+----
+2	1	5
+
+query II
+SELECT * FROM SEMANTIC_VIEW(dr DIMENSIONS identities.is_identified METRICS events.people WHERE events.utc_hour >= TIMESTAMP '2026-01-02 11:00:00') ORDER BY 1;
+----
+false	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# aggregating dimensions over the stored hours: a distinct count is counted over the stored rows of each identity; any
+# other aggregate without a stored state is read from the sources (never computed inline from the stored rows)
+statement ok
+CREATE SEMANTIC VIEW dr_identities
+  TABLES (events AS events PRIMARY KEY (uuid), identities AS identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (events (identity_uuid) REFERENCES identities)
+  DIMENSIONS (
+    events.identity_uuid AS events.identity_uuid,
+    events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    identities.uuid AS identities.uuid,
+    identities.active_hours AS count(DISTINCT date_trunc('hour', timezone('UTC', events."timestamp"))),
+    identities.first_hour AS min(date_trunc('hour', timezone('UTC', events."timestamp"))))
+  METRICS (events.event_count AS count(*));
+
+statement ok
+ALTER SEMANTIC VIEW dr_identities SET MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW dr_identities ADD MATERIALIZATION by_hour
+  AS DIMENSIONS events.identity_uuid, events.utc_hour METRICS events.event_count;
+
+query I
+SELECT sql ILIKE '%dr_identities__by_hour%' AND sql NOT ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr_identities DIMENSIONS identities.uuid, identities.active_hours METRICS events.event_count)');
+----
+true
+
+query I
+SELECT sql ILIKE '%dr_identities__by_hour%' AND sql ILIKE '%main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(dr_identities DIMENSIONS identities.uuid, identities.first_hour METRICS events.event_count)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query IIII
+SELECT * FROM SEMANTIC_VIEW(dr_identities DIMENSIONS identities.uuid, identities.active_hours, identities.first_hour METRICS events.event_count) ORDER BY 1;
+----
+i1	2	2026-01-01 23:00:00	3
+i2	2	2026-01-02 11:00:00	2
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;

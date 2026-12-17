@@ -1,0 +1,217 @@
+# name: test/sql/semantic_layer/materializations_distinct_rollups_ducklake.test
+# description: people per UTC day counted from a materialization of the raw events: identity merges resolved when reading, inserted rows merged at query time, incremental refresh
+# group: [semantic_layer]
+
+require semantic_layer
+
+require parquet
+
+require ducklake
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/distinct_rollups.ducklake' AS pa (DATA_PATH '__TEST_DIR__/distinct_rollups_data');
+
+statement ok
+CREATE SCHEMA pa.analytics;
+
+statement ok
+CREATE TABLE pa.main.events (uuid VARCHAR, timestamp TIMESTAMPTZ, event VARCHAR, distinct_id VARCHAR, identity_uuid VARCHAR);
+
+statement ok
+CREATE TABLE pa.main.identity_distinct_id_overrides (distinct_id VARCHAR, identity_uuid VARCHAR, version BIGINT);
+
+statement ok
+CREATE TABLE pa.main.identities (uuid VARCHAR, is_identified BOOLEAN, version BIGINT, is_deleted BOOLEAN);
+
+statement ok
+CREATE VIEW pa.analytics.identities AS
+  SELECT uuid, arg_max(is_identified, version) AS is_identified
+  FROM pa.main.identities GROUP BY uuid HAVING arg_max(is_deleted, version) = false;
+
+statement ok
+INSERT INTO pa.main.identities VALUES ('i1', true, 1, false), ('i2', false, 1, false), ('i3', false, 1, false);
+
+statement ok
+INSERT INTO pa.main.events VALUES
+  ('e1', '2026-01-05 10:00:00+00', '$pageview', 'anon1', 'i1'),
+  ('e2', '2026-01-05 10:05:00+00', 'Signed Up', 'anon1', 'i1'),
+  ('e3', '2026-03-20 09:00:00+00', 'Purchased', 'user1', 'i1'),
+  ('e4', '2026-01-05 11:00:00+00', '$pageview', 'anon2', 'i2'),
+  ('e5', '2026-02-11 08:00:00+00', 'Signed Up', 'anon2', 'i2');
+
+statement ok
+CREATE SEMANTIC VIEW product_analytics
+  TABLES (
+    events     AS pa.main.events PRIMARY KEY (uuid),
+    overrides  AS (SELECT distinct_id, arg_max(identity_uuid, version) AS identity_uuid
+                   FROM pa.main.identity_distinct_id_overrides GROUP BY distinct_id) PRIMARY KEY (distinct_id),
+    identities AS pa.analytics.identities PRIMARY KEY (uuid))
+  RELATIONSHIPS (
+    events (distinct_id)  REFERENCES overrides,
+    events (identity_key) REFERENCES identities)
+  DIMENSIONS (
+    events.distinct_id        AS events.distinct_id,
+    events.stored_identity    AS events.identity_uuid,
+    events.identity_key       AS COALESCE(overrides.identity_uuid, events.identity_uuid),
+    events.utc_hour           AS date_trunc('hour', timezone('UTC', events."timestamp")),
+    identities.uuid           AS identities.uuid,
+    identities.is_identified  AS identities.is_identified)
+  METRICS (
+    events.event_count        AS count(*),
+    events.people             AS count(DISTINCT identities.uuid),
+    events.identified_people  AS count(DISTINCT identities.uuid) FILTER (WHERE identities.is_identified));
+
+statement ok
+ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION hourly IN pa
+  AS DIMENSIONS events.distinct_id, events.stored_identity, events.utc_hour
+     METRICS events.event_count;
+
+query IIII
+SELECT usable, not_usable_reason, incremental, not_incremental_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL	true	NULL
+
+# the people are counted from the stored rows, the identities joined back through the resolved identity
+query I
+SELECT sql ILIKE '%product_analytics__hourly%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
+----
+true
+
+query I
+SELECT sql ILIKE '%product_analytics__hourly%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people, events.identified_people)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
+----
+2026-01-05 00:00:00	2
+2026-02-11 00:00:00	1
+2026-03-20 00:00:00	1
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people, events.identified_people) ORDER BY 1;
+----
+false	1	0
+true	1	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# an identity merge appends an override: anon2 now is i1, the day's count drops by one without a refresh
+statement ok
+INSERT INTO pa.main.identity_distinct_id_overrides VALUES ('anon2', 'i1', 1);
+
+query II
+SELECT usable, not_usable_reason FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	NULL
+
+query I
+SELECT sql ILIKE '%product_analytics__hourly%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
+----
+2026-01-05 00:00:00	1
+2026-02-11 00:00:00	1
+2026-03-20 00:00:00	1
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people, events.identified_people) ORDER BY 1;
+----
+true	1	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+# new events: read as the stored rows plus the inserted rows
+statement ok
+INSERT INTO pa.main.events VALUES
+  ('e6', '2026-02-11 09:00:00+00', '$pageview', 'anon3', 'i3'),
+  ('e7', '2026-03-20 10:00:00+00', '$pageview', 'anon2', 'i2'),
+  ('e8', '2026-01-05 13:00:00+00', '$pageview', 'anon4', 'i2');
+
+query II
+SELECT usable, not_usable_reason ILIKE 'reads the rows inserted into pa.main.events since snapshot %' FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
+----
+true	true
+
+query I
+SELECT sql ILIKE '%ducklake_table_insertions(''pa'', ''main'', ''events''%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
+----
+2026-01-05 00:00:00	2
+2026-02-11 00:00:00	2
+2026-03-20 00:00:00	1
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people, events.identified_people) ORDER BY 1;
+----
+false	2	0
+true	1	1
+
+endloop
+
+statement ok
+RESET semantic_view_materializations;
+
+query I
+ALTER SEMANTIC VIEW product_analytics REFRESH MATERIALIZATION hourly INCREMENTAL;
+----
+Materialization hourly refreshed (INCREMENTAL: 3 group(s) changed).
+
+query I
+SELECT sql ILIKE '%product_analytics__hourly%' AND sql NOT ILIKE '%ducklake_table_insertions%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc(''day'', events.utc_hour) AS day METRICS events.people)');
+----
+true
+
+loop setting 0 2
+
+statement ok
+SET semantic_view_materializations = ${setting};
+
+query II
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS date_trunc('day', events.utc_hour) AS day METRICS events.people) ORDER BY 1;
+----
+2026-01-05 00:00:00	2
+2026-02-11 00:00:00	2
+2026-03-20 00:00:00	1
+
+query III
+SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.is_identified METRICS events.people, events.identified_people) ORDER BY 1;
+----
+false	2	0
+true	1	1
+
+endloop

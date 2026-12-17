@@ -702,8 +702,8 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 ```
 
 ```sql
-ALTER SEMANTIC VIEW <view> ADD MATERIALIZATION [IF NOT EXISTS] <name>
-  [REFRESH_MODE = AUTO | FULL | INCREMENTAL] [IN <database>[.<schema>]]
+ALTER SEMANTIC VIEW <view> ADD [OR REPLACE] MATERIALIZATION [IF NOT EXISTS] <name>   -- not both
+  [REFRESH_MODE = AUTO | FULL | INCREMENTAL] [TIME_ZONE = '<zone>'] [IN <database>[.<schema>]]
   AS DIMENSIONS <dimension> [, ...] METRICS <metric> [, ...]
 ALTER SEMANTIC VIEW <view> REFRESH MATERIALIZATION <name> [AUTO | FULL | INCREMENTAL]
 ALTER SEMANTIC VIEW <view> DROP MATERIALIZATION [IF EXISTS] <name>
@@ -718,9 +718,13 @@ group of the materialization's dimensions and holds the *state* of every aggrega
 that coarser queries and incremental refreshes stay exact: `SUM` stores a sum and a count, `AVG` a sum and a count,
 `COUNT` a count, `MIN` / `MAX` the extreme value, `arg_min(v, k)` / `arg_max` (and `min_by` / `max_by`) the value and
 its ordering key (among the rows where neither is NULL; ties pick any of them, as on the sources), plus the number of
-rows of the group. Other aggregates
-(`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. Physical table names include a persisted allocation ID,
-so identically named views in different schemas or databases have separate storage; renames keep the same tables.
+rows of the group. Other aggregates (`COUNT(DISTINCT ...)`, `median`, ...) are stored as they are. A
+materialization storing a time bucket (see Time ranges below) is clustered by it, so that a range filter reads only
+the matching files and row groups: on DuckLake, `PARTITIONED BY` the year and month of the bucket and `SORTED BY` it
+(kept by inserts and compactions; the parallel writes of a build are ordered once compacted), on DuckDB, written in
+its order.
+Physical table names include a persisted allocation ID, so identically named views in different schemas or
+databases have separate storage; renames keep the same tables.
 Restoration rejects legacy allocations claimed by multiple owners and preserves their tables and metadata.
 
 **When a query uses it.** A block of a query is read from a materialization when the materialization stores all of
@@ -729,7 +733,9 @@ its aggregates, the query's dimensions and `WHERE` clause can be computed from t
 rolls the stored groups up (`SUM` of sums, sum of sums divided by sum of counts for `AVG`, ...); aggregates stored as
 they are only answer queries at the materialization's own grain. When several materializations qualify, the one with
 the fewest dimensions (the fewest groups to aggregate) is read. Derived metrics combine blocks read from
-materializations and blocks computed from the sources.
+materializations and blocks computed from the sources. A `count(DISTINCT k)` (a metric or an aggregating dimension)
+the materialization does not store is still answered, at any grain, when `k` can be computed from its stored
+dimensions: storing the sessions per person and hour answers the visits per person or per day.
 
 **Joining tables back.** A materialization storing a relationship's key (its referencing columns or dimension, or the
 referenced key) also serves the dimensions of the referenced table and of the tables it references: they are joined to
@@ -748,8 +754,8 @@ SELECT customers.segment, AGG(lines.revenue) FROM sales GROUP BY customers.segme
 that table, as a metric or as an ad-hoc aggregate of its `METRICS`, at a grain from which the relationship's key can be
 computed (possibly through tables joined back): the stored states are rolled up per key, instead of aggregating the
 source rows. This applies wherever the member is used: as a dimension, in `WHERE`, and as a dimension of another
-table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are only answer at the
-materialization's own grain (a `COUNT(DISTINCT ...)` of a customer without orders is 0).
+table's metrics. The aggregation must not nest aggregates, and aggregates stored as they are (`median`, ...) only
+answer at the materialization's own grain.
 
 For example, first and last events per identity, with identity merges resolved when reading (the relationship keyed by
 a dimension above), and every source of the materialization a raw, append-only table:
@@ -761,8 +767,9 @@ ALTER SEMANTIC VIEW product_analytics ADD MATERIALIZATION identity_events IN lak
 -- identities.first_event_at AS MIN(events.timestamp) is read from it: a merge changes the result, not the table
 SELECT DATE_TRUNC('month', identities.first_event_at) AS cohort, AGG(identities.identity_count)
 FROM product_analytics GROUP BY ALL;
-``` `semantic_view_sql()` shows which tables a query reads, and
-`SET semantic_view_materializations = false` disables them.
+```
+
+`semantic_view_sql()` shows which tables a query reads, and `SET semantic_view_materializations = false` disables them.
 
 **Freshness.** Materializations of DuckLake tables record the snapshot they were built at; a query uses one only if
 none of its sources changed since (or within `MAX_STALENESS`, see below). When the only changes of a block's sources
@@ -776,6 +783,31 @@ macros can be replaced without changing any source snapshot. Materializations us
 and require `MAX_STALENESS` to be read. Prepared statements check freshness again at every execution.
 `SHOW SEMANTIC MATERIALIZATIONS` tells whether each materialization is usable and why not (or that it is read with
 inserted rows).
+
+**Time zones.** A materialization storing values computed from a `TIMESTAMP WITH TIME ZONE` (a `DATE` cast,
+`date_trunc`, ...) records the session's `TimeZone` (or `TIME_ZONE = '<zone>'`) and is read only by sessions in that
+zone. Buckets of UTC, such as `date_trunc('hour', timezone('UTC', ts))`, are readable from every zone (its `time_zone`
+column in `SHOW SEMANTIC MATERIALIZATIONS` is NULL).
+
+**Time ranges.** A materialization storing a UTC minute, hour or day of a timestamp column also answers range filters
+on that column (`ts >= A AND ts < B`, `BETWEEN`, with constant bounds): the buckets wholly inside the range are read
+from the materialization, and the partial buckets at its edges from the sources. Stored minutes and hours also answer
+coarser buckets in the session's zone (`date_trunc('day', ts)`, `metric_time.week`, ...) when the zone's offsets are
+whole hours over the instants read, as for `Europe/Paris`: those of the range, and where it has no bound, those the
+column statistics of the stored rows (and of the source, for rows inserted since) hold. Other zones read the sources,
+as does a column holding infinite timestamps without a range bounding both sides.
+
+```sql
+-- events.utc_hour AS date_trunc('hour', timezone('UTC', events."timestamp")), stored
+SET TimeZone = 'Europe/Paris';
+SELECT * FROM SEMANTIC_VIEW(product_analytics
+  DIMENSIONS events.identity_uuid, date_trunc('day', events."timestamp") METRICS events.event_count
+  WHERE events."timestamp" >= '2026-03-01 10:30' AND events."timestamp" < '2026-03-31');
+```
+
+`benchmark/product_analytics/setup.sql` is a complete example: events keyed to identities through identity merges,
+and one materialization per person, UTC hour and session serving the active people, people over time and per-day
+activity ([measurements](docs/benchmarks.md#product-analytics-queries)).
 
 **Refresh.** `REFRESH MATERIALIZATION` brings a materialization up to date in its own transaction, using its
 `REFRESH_MODE` unless another mode is given:
@@ -798,8 +830,8 @@ metadata, reads their inserted and deleted rows since the last refresh (`ducklak
   SUM(orders.amount))` aggregated again by `AVG(customers.order_total)`) recompute, as of before and as of now, the
   rows whose nested aggregation reads them; here too `AUTO` rebuilds the block instead;
 - `SUM`, `COUNT` and `AVG` states are updated arithmetically; groups whose row count drops to zero disappear;
-- `MIN` / `MAX` merge new rows directly, and groups that lost rows are recomputed from the sources, like every
-  affected group of an aggregate stored as is.
+- `MIN` / `MAX` and `arg_min` / `arg_max` merge new rows directly, and groups that lost rows are recomputed from the
+  sources, like every affected group of an aggregate stored as is.
 
 A refresh falls back to a full rebuild (or fails in `INCREMENTAL` mode) when a source is not a DuckLake table, a
 dimension aggregates other rows, a metric uses a subquery, a replaceable SQL macro, or a nested aggregation of anything but the columns of a
@@ -823,6 +855,26 @@ already stored with the same definition reattaches it too: this is how one store
 comes back. `DROP SEMANTIC VIEW` and `DROP MATERIALIZATION` drop the tables and records of the attached
 materializations, and renaming the view keeps them; one not reattached yet is left untouched. A DuckLake catalog
 attached under another name is found again (materializations stored in in-memory databases are gone with them).
+
+**Re-applying a definition.** A caller that keeps materialization definitions in code and re-applies them on every
+run should use `ADD OR REPLACE MATERIALIZATION` (`IF NOT EXISTS` only checks the name). The new definition is compared
+with the stored one as planned, not as written: whitespace, case and identifier quoting do not matter.
+
+- Not stored: it is added.
+- The same dimensions, aggregates, storage (`IN`), time setting (`TIME_ZONE`, or the session `TimeZone` recorded
+  for zone-dependent values), `REFRESH_MODE`, and aggregate and dimension names: nothing is done. Nothing is built or
+  scanned, and the tables, snapshots and incremental state are kept.
+- The same stored rows with another `REFRESH_MODE` or other names: the recorded definition is replaced and the tables
+  are kept.
+- Other dimensions, aggregates, storage or time setting: the new definition is built and the previous tables are
+  dropped. As with other materialization DDL, a failed build leaves the previous materialization serving. When the
+  storage database changes, each database commits separately, the new one first.
+
+The statement's status and the `last_change` column of `SHOW SEMANTIC MATERIALIZATIONS` say `ADDED`, `UNCHANGED` or
+`REPLACED`. The connections of an instance share its semantic views: they read the new definition from their next
+query, and a transaction older than the replacement, which does not see the new tables, reads the sources. Another
+instance keeps the definition it holds until it re-creates the view, which reattaches the new one. Until then it finds
+the previous tables dropped and reads the sources. Tables kept by a replacement are valid for both definitions.
 
 Valid materializations can be reattached from read-only storage; adding, refreshing, dropping or renaming them
 requires writable storage. DDL stages its storage changes before publishing the new semantic view, so a failed
@@ -983,7 +1035,7 @@ SERVICE`, `AI_SQL_GENERATION`, `AI_QUESTION_CATEGORIZATION`, `AI_VERIFIED_QUERIE
 - `MAX_STALENESS` is a number of seconds. Materializations of DuckDB tables, whose changes cannot be tracked, are only
   read within it.
 - `REFRESH MATERIALIZATION` accepts an explicit `AUTO`, `FULL` or `INCREMENTAL` mode, and `ADD MATERIALIZATION` a
-  storage database (`IN`).
+  storage database (`IN`) and an `OR REPLACE` form.
 - Expressions may reference physical columns of other logical tables directly (Snowflake requires a fact).
 - Metric `FILTER (WHERE ...)`, `OFFSET (<dimension> BY <interval>)` and `CUMULATIVE (...)` clauses, and the built-in
   time spine (`TIME (<column>)`, logical table `metric_time`) are extensions, modeled on

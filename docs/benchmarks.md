@@ -276,3 +276,59 @@ python3 scripts/bench_materializations.py --dir /tmp/semantic_layer_materializat
 ```
 
 The script saves the generated SQL and raw CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.
+
+## Product analytics queries
+
+`scripts/bench_product_analytics.py` runs the queries of `benchmark/product_analytics/queries.sql` three ways: the
+handwritten SQL, over the events with their identity resolved through the identity merges, and the semantic query,
+reading the sources (`semantic_view_materializations = false`) or the `identity_events_hourly` materialization. The
+three returned the same rows for every query, and `EXPLAIN` confirmed that only the last read the materialization.
+
+- q1_active_people: the identified people active in the last 30 days, sorted by last seen, a page of 50 with their
+  events, visits, last country and city, the identified and anonymous counts, and the page's events per day;
+- q2_people_over_time: active, new and returning people of the 30 days and of the 30 days before, and per day;
+- q3_people_over_time_paris: q2 with the days of Europe/Paris;
+- q4_person_activity: one person's events and visits per day over 26 weeks.
+
+Data (`benchmark/product_analytics/setup.sql`, in a local DuckLake): 100,000,000 events over the 90 days to
+2026-12-01, 200,000 identities with two distinct ids each (every 20th merged into another identity), 10,000,000
+sessions of about 10 events within 30 minutes, each in one country and city. The materialization stores the event
+count, the first and last event time and the last country and city per `(distinct_id, identity_uuid, UTC hour,
+session_id)`: 14,090,261 rows, built in 14 s. The visits are the distinct sessions of the stored rows. Its table is
+partitioned by the month of the UTC hour and sorted by it: the 30-day ranges read one of its three files.
+
+DuckDB v2.0.1 (the pinned submodule) + DuckLake, release build, Apple M4 Pro (14 cores, 48 GB), 2026-12-16. Medians of
+5 warm runs per path (CLI `.timer`), alternating paths, on a shared machine (load average about 40).
+
+| Query | Rows | Handwritten (ms) | Semantic, sources (ms) | Semantic, materialization (ms) | Speedup |
+|---|---:|---:|---:|---:|---:|
+| q1_active_people | 50 | 1,377 | 1,558 | 681 | 2.0x |
+| q2_people_over_time | 33 | 863 | 1,209 | 419 | 2.1x |
+| q3_people_over_time_paris | 33 | 886 | 1,372 | 448 | 2.0x |
+| q4_person_activity | 41 | 702 | 769 | 245 | 2.9x |
+
+What limits the materialized queries:
+
+- **The stored rows.** The 30 days hold 4.70M stored rows for 33M events: 7 events per row, about 1.4 rows per
+  session, as a session spans one or two stored hours and the synthetic people have about one short session per
+  active day. The materialized reads scale with the stored rows and the handwritten SQL with the events: data with
+  more events per session favours the materialization more.
+- **q1's events per day are read from the sources.** That query filters on `identities.uuid IN (SELECT uuid FROM
+  page)`, and a filter with a subquery is not served from a materialization. At 100M events it takes 0.56 s from the
+  sources and 0.15 s from the materialization with the page's 50 ids as a literal list; the people query itself takes
+  0.44 s.
+- **q4 reads every stored row.** Its filter on `identities.uuid` applies after the identity of the stored
+  `distinct_id` is resolved through the merges, so it reaches no stored column, whatever the table's order.
+- **The order within a month.** A build's parallel writes leave its row groups mostly out of order (about 300 of a
+  month's 720 hours each); once an incremental refresh and `ducklake_merge_adjacent_files` rewrite a month, its row
+  groups hold about 18 hours each and ranges shorter than a month read about 40% fewer bytes (7 days: 25 to 16 MB).
+  Day partitions prune exactly but cost more than they save: reading 30 to 90 files, q1, q2 and q4 took 37 to 67%
+  longer.
+
+```bash
+VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake GEN=ninja make
+python3 scripts/bench_product_analytics.py --dir /tmp/semantic_layer_product_analytics --events 100000000 --runs 5
+```
+
+The script runs `setup.sql` in `--dir` (`--events` and `--days`, 90 by default, size the data), then the queries, and
+saves the generated script and CLI output in `--dir/benchmark.sql` and `--dir/benchmark.log`.

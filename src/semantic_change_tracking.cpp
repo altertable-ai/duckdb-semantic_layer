@@ -14,7 +14,16 @@
 
 namespace duckdb {
 
+static constexpr const char *DUCKDB_CATALOG_TYPE = "duckdb";
 static constexpr const char *DUCKLAKE_CATALOG_TYPE = "ducklake";
+
+bool SemanticIsDuckLakeCatalog(Catalog &catalog) {
+	return catalog.GetCatalogType() == DUCKLAKE_CATALOG_TYPE;
+}
+
+bool SemanticStoresMaterializations(Catalog &catalog) {
+	return SemanticIsDuckLakeCatalog(catalog) || catalog.GetCatalogType() == DUCKDB_CATALOG_TYPE;
+}
 
 SemanticSourceTable ClassifySemanticSource(ClientContext &context, const SemanticModel &model, idx_t table,
                                            string &reason) {
@@ -24,7 +33,7 @@ SemanticSourceTable ClassifySemanticSource(ClientContext &context, const Semanti
 		return SemanticSourceTable();
 	}
 	auto catalog = Catalog::GetCatalogEntry(context, Identifier(logical.catalog_name));
-	if (!catalog || catalog->GetCatalogType() != DUCKLAKE_CATALOG_TYPE) {
+	if (!catalog || !SemanticIsDuckLakeCatalog(*catalog)) {
 		reason = "logical table \"" + logical.name + "\" reads " + logical.catalog_name + "." + logical.schema_name +
 		         "." + logical.table_name + ", which is not a DuckLake table";
 		return SemanticSourceTable();

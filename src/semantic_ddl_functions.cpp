@@ -70,7 +70,7 @@ struct SemanticCreateData : public SemanticDDLData {
 			    if (previous) {
 				    AdoptMaterializationStates(*model, *previous);
 			    }
-			    ApplySemanticMaterializationChange(context, previous, model, {}, obsolete, [&] {
+			    ApplyRestoredMaterializations(context, previous, model, obsolete, [&] {
 				    ApplySemanticViewChange(context, SemanticQualifiedName(), model.get());
 			    });
 		    })) {
@@ -112,9 +112,8 @@ struct SemanticDropData : public SemanticDDLData {
 	string Execute(ClientContext &context) const override {
 		bool dropped_placeholder = false;
 		auto dropped = state->registry.Drop(name, [&](shared_ptr<SemanticModel> previous) {
-			ApplySemanticMaterializationChange(context, previous, nullptr, {}, {}, [&] {
-				dropped_placeholder = ApplySemanticViewChange(context, name, nullptr);
-			});
+			ApplyEditedMaterializations(context, previous, nullptr,
+			                            [&] { dropped_placeholder = ApplySemanticViewChange(context, name, nullptr); });
 		});
 		if (dropped || dropped_placeholder) {
 			return DisplayName() + " successfully dropped.";
@@ -144,11 +143,10 @@ static unique_ptr<FunctionData> SemanticDropBind(ClientContext &context, TableFu
 struct SemanticAlterData : public SemanticDDLData {
 	using SemanticDDLData::SemanticDDLData;
 	bool if_exists;
-	//! The view as found at bind time, and its altered version; null when the view does not exist
+	//! The view as found at bind time, and its altered version (`existing` itself when the statement changes
+	//! nothing); null when the view does not exist
 	shared_ptr<SemanticModel> existing;
 	shared_ptr<SemanticModel> model;
-	//! Materializations the altered view adds (built before it replaces the view)
-	vector<shared_ptr<SemanticMaterialization>> added;
 	string message = "Statement executed successfully.";
 
 	string Execute(ClientContext &context) const override {
@@ -158,10 +156,12 @@ struct SemanticAlterData : public SemanticDDLData {
 			}
 			throw CatalogException("Semantic view with name \"%s\" does not exist!", name.name);
 		}
+		if (model == existing) {
+			return message;
+		}
 		if (!state->registry.Replace(*existing, model, [&] {
-			    ApplySemanticMaterializationChange(context, existing, model, added, {}, [&] {
-				    ApplySemanticViewChange(context, existing->Name(), model.get());
-			    });
+			    ApplyEditedMaterializations(context, existing, model,
+			                                [&] { ApplySemanticViewChange(context, existing->Name(), model.get()); });
 		    })) {
 			throw CatalogException("Semantic view \"%s\" was dropped or altered by a concurrent statement", name.name);
 		}
@@ -169,14 +169,13 @@ struct SemanticAlterData : public SemanticDDLData {
 	}
 };
 
-template <class EDIT>
-static unique_ptr<FunctionData> SemanticAlterBind(ClientContext &context, TableFunctionBindInput &input,
-                                                  vector<LogicalType> &return_types, vector<Identifier> &names,
-                                                  EDIT edit) {
+template <class DATA = SemanticAlterData, class EDIT>
+static unique_ptr<DATA> SemanticAlterBind(ClientContext &context, TableFunctionBindInput &input,
+                                          vector<LogicalType> &return_types, vector<Identifier> &names, EDIT edit) {
 	StatusColumn(return_types, names);
 	auto &state = input.info->Cast<SemanticViewsFunctionInfo>().state;
 	auto if_exists = BooleanValue::Get(input.inputs[3]);
-	auto result = make_uniq<SemanticAlterData>(
+	auto result = make_uniq<DATA>(
 	    state, SemanticViewRegistry::ResolveDDLName(context, NameArguments(input, 0), IfNotFound(if_exists)));
 	result->if_exists = if_exists;
 	result->existing = state->registry.Get(result->name);
@@ -186,18 +185,9 @@ static unique_ptr<FunctionData> SemanticAlterBind(ClientContext &context, TableF
 		result->model = BuildSemanticModel(context, *definition, definition->name);
 		result->model->created_on = result->existing->created_on;
 		AdoptMaterializationStates(*result->model, *result->existing);
-		for (auto &materialization : result->model->materializations) {
-			bool adopted = false;
-			for (auto &old : result->existing->materializations) {
-				adopted = adopted || old->state == materialization->state;
-			}
-			if (!adopted) {
-				result->added.push_back(materialization);
-			}
-		}
 		BindSemanticViewChange(context, input.binder, result->name, definition->name);
 	}
-	return std::move(result);
+	return result;
 }
 
 static unique_ptr<FunctionData> SemanticRenameBind(ClientContext &context, TableFunctionBindInput &input,
@@ -230,7 +220,7 @@ static unique_ptr<FunctionData> SemanticSetMaxStalenessBind(ClientContext &conte
 //===--------------------------------------------------------------------===//
 // Materializations
 //===--------------------------------------------------------------------===//
-static idx_t FindMaterialization(const ParsedSemanticView &definition, const string &name) {
+static idx_t MaterializationIndex(const ParsedSemanticView &definition, const string &name) {
 	for (idx_t m = 0; m < definition.materializations.size(); m++) {
 		if (StringUtil::CIEquals(definition.materializations[m].name, name)) {
 			return m;
@@ -239,30 +229,80 @@ static idx_t FindMaterialization(const ParsedSemanticView &definition, const str
 	return DConstants::INVALID_INDEX;
 }
 
+//! ADD [OR REPLACE] MATERIALIZATION: records what the statement did to the materialization (SHOW's last_change)
+struct SemanticAddMaterializationData : public SemanticAlterData {
+	using SemanticAlterData::SemanticAlterData;
+	//! Null when the statement defines nothing (IF NOT EXISTS found it)
+	shared_ptr<SemanticMaterializationState> materialization_state;
+	SemanticMaterializationChange change;
+
+	string Execute(ClientContext &context) const override {
+		auto result = SemanticAlterData::Execute(context);
+		if (materialization_state) {
+			lock_guard<mutex> guard(materialization_state->lock);
+			materialization_state->last_change = SemanticMaterializationChangeToString(change);
+		}
+		return result;
+	}
+};
+
+static string AddMaterializationMessage(SemanticMaterializationChange change) {
+	switch (change) {
+	case SemanticMaterializationChange::ADDED:
+		return "Materialization successfully added.";
+	case SemanticMaterializationChange::UNCHANGED:
+		return "Materialization unchanged, statement succeeded.";
+	case SemanticMaterializationChange::REDEFINED:
+		return "Materialization successfully replaced, its stored rows kept.";
+	case SemanticMaterializationChange::REBUILT:
+		return "Materialization successfully replaced and rebuilt.";
+	}
+	throw InternalException("unknown SemanticMaterializationChange");
+}
+
+//! ADD [OR REPLACE] MATERIALIZATION [IF NOT EXISTS]. OR REPLACE replaces the definition of an existing
+//! materialization; what that does to it is classified by ClassifyMaterializationChange, and an unchanged one is
+//! left as it is (the view is not altered).
 static unique_ptr<FunctionData> SemanticAddMaterializationBind(ClientContext &context, TableFunctionBindInput &input,
                                                                vector<LogicalType> &return_types,
                                                                vector<Identifier> &names) {
 	auto payload = SemanticLowering::Decode<ParsedSemanticMaterializationPayload>(input.inputs[4]);
 	auto materialization = &payload->materialization;
-	auto if_not_exists = BooleanValue::Get(input.inputs[5]);
-	bool skipped = false;
-	auto result = SemanticAlterBind(context, input, return_types, names, [&](ParsedSemanticView &definition) {
-		if (FindMaterialization(definition, materialization->name) != DConstants::INVALID_INDEX) {
-			if (!if_not_exists) {
-				throw CatalogException("Materialization \"%s\" already exists in semantic view \"%s\"",
-				                       materialization->name, definition.name.name);
-			}
-			skipped = true;
-			return;
-		}
-		definition.materializations.push_back(std::move(*materialization));
-	});
-	auto &data = result->Cast<SemanticAlterData>();
-	if (data.existing) {
-		data.message =
-		    skipped ? "Materialization already exists, statement succeeded." : "Materialization successfully added.";
+	auto name = materialization->name;
+	auto on_conflict = EnumUtil::FromString<OnCreateConflict>(StringArgument(input, 5));
+	bool found = false;
+	auto result = SemanticAlterBind<SemanticAddMaterializationData>(
+	    context, input, return_types, names, [&](ParsedSemanticView &definition) {
+		    auto index = MaterializationIndex(definition, name);
+		    if (index == DConstants::INVALID_INDEX) {
+			    definition.materializations.push_back(std::move(*materialization));
+			    return;
+		    }
+		    found = true;
+		    if (on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
+			    throw CatalogException("Materialization \"%s\" already exists in semantic view \"%s\"", name,
+			                           definition.name.name);
+		    }
+		    if (on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			    definition.materializations[index] = std::move(*materialization);
+		    }
+	    });
+	if (!result->existing) {
+		return std::move(result);
 	}
-	return result;
+	if (found && on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+		result->message = "Materialization already exists, statement succeeded.";
+		result->model = result->existing;
+		return std::move(result);
+	}
+	auto defined = FindMaterialization(*result->model, name);
+	result->change = ClassifyMaterializationChange(FindMaterialization(*result->existing, name).get(), *defined);
+	result->materialization_state = defined->state;
+	result->message = AddMaterializationMessage(result->change);
+	if (result->change == SemanticMaterializationChange::UNCHANGED) {
+		result->model = result->existing;
+	}
+	return std::move(result);
 }
 
 static unique_ptr<FunctionData> SemanticDropMaterializationBind(ClientContext &context, TableFunctionBindInput &input,
@@ -271,7 +311,7 @@ static unique_ptr<FunctionData> SemanticDropMaterializationBind(ClientContext &c
 	auto name = StringArgument(input, 4);
 	auto if_exists = BooleanValue::Get(input.inputs[5]);
 	return SemanticAlterBind(context, input, return_types, names, [&](ParsedSemanticView &definition) {
-		auto index = FindMaterialization(definition, name);
+		auto index = MaterializationIndex(definition, name);
 		if (index == DConstants::INVALID_INDEX) {
 			if (!if_exists) {
 				throw CatalogException("Materialization \"%s\" does not exist in semantic view \"%s\"", name,
@@ -315,11 +355,7 @@ static unique_ptr<FunctionData> SemanticRefreshMaterializationBind(ClientContext
 	result->model = state->registry.Get(result->name);
 	if (result->model) {
 		auto materialization_name = StringArgument(input, 4);
-		for (auto &materialization : result->model->materializations) {
-			if (StringUtil::CIEquals(materialization->name, materialization_name)) {
-				result->materialization = materialization;
-			}
-		}
+		result->materialization = FindMaterialization(*result->model, materialization_name);
 		if (!result->materialization) {
 			throw CatalogException("Materialization \"%s\" does not exist in semantic view \"%s\"",
 			                       materialization_name, result->name.name);
@@ -355,7 +391,7 @@ void RegisterSemanticDDLFunctions(ExtensionLoader &loader, shared_ptr<SemanticVi
 	    SemanticDDLScan, SemanticSetMaxStalenessBind, SemanticDDLInit, state));
 	loader.RegisterFunction(
 	    SemanticViewsTableFunction(SEMANTIC_VIEW_ADD_MATERIALIZATION_FUNCTION,
-	                               name_and({LogicalType::BOOLEAN, LogicalType::BLOB, LogicalType::BOOLEAN}),
+	                               name_and({LogicalType::BOOLEAN, LogicalType::BLOB, LogicalType::VARCHAR}),
 	                               SemanticDDLScan, SemanticAddMaterializationBind, SemanticDDLInit, state));
 	loader.RegisterFunction(
 	    SemanticViewsTableFunction(SEMANTIC_VIEW_DROP_MATERIALIZATION_FUNCTION,

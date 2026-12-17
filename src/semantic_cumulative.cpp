@@ -176,9 +176,8 @@ unique_ptr<SelectNode> PreAggregate(ClientContext &context, SemanticCumulativePa
 		states[k].kind = ClassifySemanticAggregate(function, types[k]);
 		states[k].type = types[k];
 		states[k].prefix = "__sv_s" + to_string(k);
-		auto ordered = function.OrderBy() && !function.OrderBy()->orders.empty();
 		if (states[k].kind == SemanticAggregateKind::OPAQUE &&
-		    (!function.Distinct() || ordered || function.ExportState())) {
+		    (!function.Distinct() || HasOrderBy(function) || function.ExportState())) {
 			return nullptr;
 		}
 	}
