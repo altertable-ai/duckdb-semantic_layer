@@ -735,13 +735,15 @@ SemanticQueryCompiler::SemanticQueryCompiler(const SemanticModel &model, ClientC
 }
 
 SemanticQuerySpec SemanticQueryCompiler::Resolve(const vector<ParsedSemanticQueryItem> &items,
-                                                 optional_ptr<ParsedExpression> where) {
+                                                 optional_ptr<ParsedExpression> where,
+                                                 optional_ptr<vector<idx_t>> sources) {
 	SemanticQuerySpec spec;
 	BindQuery(spec);
 	SemanticResolveContext resolve_context;
 	resolve_context.allow_private = false;
 	resolve_context.in_query = true;
-	for (auto &item : items) {
+	for (idx_t i = 0; i < items.size(); i++) {
+		auto &item = items[i];
 		if (!item.expression) {
 			auto table = model.FindTable(item.star_table);
 			if (!table.IsValid()) {
@@ -752,6 +754,9 @@ SemanticQuerySpec SemanticQueryCompiler::Resolve(const vector<ParsedSemanticQuer
 				auto &member = model.members[m];
 				if (member.table == table.GetIndex() && member.Kind() == item.kind && !member.IsPrivate()) {
 					spec.items.push_back(SemanticQueryItem {item.kind, SemanticMarkers::Member(m), member.Name()});
+					if (sources) {
+						sources->push_back(i);
+					}
 				}
 			}
 			continue;
@@ -775,6 +780,9 @@ SemanticQuerySpec SemanticQueryCompiler::Resolve(const vector<ParsedSemanticQuer
 		resolved = SemanticResolveTransforms(analyzer, std::move(resolved), item.kind, what);
 		spec.items.push_back(SemanticQueryItem {item.kind, std::move(resolved), output_name});
 		spec.items.back().display_name = item.display_name;
+		if (sources) {
+			sources->push_back(i);
+		}
 	}
 	if (where) {
 		resolve_context.what = "Invalid WHERE clause";

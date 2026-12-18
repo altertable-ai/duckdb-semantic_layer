@@ -94,7 +94,7 @@ Materialization successfully replaced, its stored rows kept.
 query IIIII
 SELECT tables = (FROM saved), refresh_mode, metrics, last_change, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-true	FULL	[events.event_count, first_seen]	REPLACED	true
+true	FULL	[events.event_count, 'min(events.ts) AS first_seen']	REPLACED	true
 
 query I
 SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.who METRICS min(events.ts) AS first_seen)');
@@ -119,7 +119,7 @@ CREATE SEMANTIC VIEW v TABLES (events AS events PRIMARY KEY (id))
 query IIIII
 SELECT tables = (FROM saved), refresh_mode, metrics, last_change IS NULL, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-true	FULL	[events.event_count, first_seen]	true	true
+true	FULL	[events.event_count, 'min(events.ts) AS first_seen']	true	true
 
 query I
 ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m REFRESH_MODE = FULL AS DIMENSIONS events.who METRICS events.event_count, min(events.ts) AS first_seen;
@@ -155,7 +155,7 @@ Materialization successfully replaced and rebuilt.
 query IIII
 SELECT tables = (FROM saved), metrics, last_change, last_refresh_detail FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-false	[events.event_count, first_seen, events.total]	REPLACED	initial build
+false	[events.event_count, 'min(events.ts) AS first_seen', events.total]	REPLACED	initial build
 
 query I
 SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '__semantic_materializations' AND table_name LIKE 'v__m__%';
@@ -209,7 +209,7 @@ Materialization successfully replaced and rebuilt.
 query II
 SELECT dimensions, time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-[events.day]	UTC
+['events."day"']	UTC
 
 query I
 SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.day METRICS events.event_count)');

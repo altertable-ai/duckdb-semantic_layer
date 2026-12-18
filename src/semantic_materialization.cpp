@@ -5,12 +5,14 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/to_string.hpp"
 #include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -52,12 +54,55 @@ ResolveTimeDependency(ClientContext &context, const ParsedSemanticMaterializatio
 	return result;
 }
 
+//! `expr`, resolved, with its member and column markers written back as references qualified with their logical table
+//! (a derived metric has none): a semantic query of the view resolves them to the same members and columns, as a
+//! qualified name is never ambiguous and a column is resolved as one only when its table has no member of its name
+static unique_ptr<ParsedExpression> QualifyReferences(const SemanticModel &model, unique_ptr<ParsedExpression> expr) {
+	auto ref = SemanticMarkers::Classify(*expr);
+	vector<string> names;
+	if (ref.Is(SemanticRefKind::MEMBER)) {
+		auto &member = model.members[ref.index];
+		if (!member.IsDerived()) {
+			names.push_back(model.tables[member.table].name);
+		}
+		names.push_back(member.Name());
+	} else if (ref.Is(SemanticRefKind::COLUMN)) {
+		names = {model.tables[ref.index].name, ref.column};
+	}
+	if (!names.empty()) {
+		return make_uniq<ColumnRefExpression>(StringsToIdentifiers(names));
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { child = QualifyReferences(model, std::move(child)); });
+	return expr;
+}
+
+//! The item of SEMANTIC_VIEW(...) that queries what `resolved` (resolved from `parsed`) stores: its members, columns
+//! and alias, as written, with every reference qualified (an unqualified name may resolve to another member, or be
+//! ambiguous)
+static string QueryableItem(const SemanticModel &model, const ParsedSemanticQueryItem &parsed,
+                            const SemanticQueryItem &resolved) {
+	if (!parsed.expression) {
+		// a wildcard resolves to member markers
+		return QualifyReferences(model, resolved.resolved->Copy())->ToString();
+	}
+	SemanticResolveContext context;
+	context.allow_private = false;
+	context.in_query = true;
+	auto result = QualifyReferences(model, model.Resolve(*parsed.expression, context))->ToString();
+	if (!parsed.alias.empty()) {
+		result += " AS " + SQLIdentifier::ToString(parsed.alias);
+	}
+	return result;
+}
+
 shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &context, SemanticModel &model,
                                                                 ParsedSemanticMaterialization &parsed) {
 	auto what = "Invalid materialization \"" + parsed.name + "\"";
 	SemanticQueryCompiler compiler(model, context);
 	SemanticAnalyzer analyzer(model, context);
-	auto resolved = compiler.Resolve(parsed.items, nullptr);
+	vector<idx_t> item_sources;
+	auto resolved = compiler.Resolve(parsed.items, nullptr, item_sources);
 	auto result = make_shared_ptr<SemanticMaterialization>();
 	result->name = parsed.name;
 	result->refresh_mode = parsed.refresh_mode;
@@ -76,6 +121,8 @@ shared_ptr<SemanticMaterialization> PlanSemanticMaterialization(ClientContext &c
 				name = model.MemberDisplayName(ref.index);
 			}
 			(kind == SemanticMemberKind::DIMENSION ? result->dimension_names : result->metric_names).push_back(name);
+			(kind == SemanticMemberKind::DIMENSION ? result->dimension_items : result->metric_items)
+			    .push_back(QueryableItem(model, parsed.items[item_sources[i]], item));
 			result->spec.items.push_back(SemanticQueryItem {item.kind, std::move(item.resolved),
 			                                                "__sv_m" + to_string(result->spec.items.size())});
 			result->spec.items.back().display_name = item.Name();

@@ -39,7 +39,7 @@ SET VARIABLE shop__fine__0 = (SELECT tables[1] FROM (SHOW SEMANTIC MATERIALIZATI
 query IIIIIIII
 SELECT name, dimensions, metrics, refresh_mode, incremental, not_incremental_reason, last_refresh, len(tables) FROM (SHOW SEMANTIC MATERIALIZATIONS IN shop);
 ----
-fine	[c.segment, c.country, o.day]	[o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers]	AUTO	false	logical table "o" reads memory.main.orders, which is not a DuckLake table	FULL	1
+fine	[c.segment, c.country, 'o."day"']	[o.revenue, o.order_count, o.qty_count, o.avg_qty, o.max_amount, o.min_amount, o.distinct_customers]	AUTO	false	logical table "o" reads memory.main.orders, which is not a DuckLake table	FULL	1
 
 # the stored state: per group, the number of rows and the state of every aggregate (AVG as sum + count, ...)
 query IIIIIII

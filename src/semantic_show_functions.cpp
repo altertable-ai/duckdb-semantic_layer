@@ -374,7 +374,7 @@ static unique_ptr<FunctionData> ShowMaterializationsBind(ClientContext &context,
 			}
 			result->rows.push_back(
 			    {Value(name.catalog), Value(name.schema), Value(name.name), Value(materialization->name),
-			     StringList(materialization->dimension_names), StringList(materialization->metric_names),
+			     StringList(materialization->dimension_items), StringList(materialization->metric_items),
 			     Value(SemanticRefreshModeToString(materialization->refresh_mode)),
 			     materialization->time_dependency ? Value(materialization->time_dependency->setting.ToString())
 			                                      : Value(LogicalType::VARCHAR),
