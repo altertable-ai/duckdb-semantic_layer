@@ -72,14 +72,13 @@ static unique_ptr<ParsedExpression> QualifyReferences(const SemanticModel &model
 	if (!names.empty()) {
 		return make_uniq<ColumnRefExpression>(StringsToIdentifiers(names));
 	}
-	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
-		child = QualifyReferences(model, std::move(child));
-	});
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { child = QualifyReferences(model, std::move(child)); });
 	return expr;
 }
 
-//! The item of SEMANTIC_VIEW(...) that queries what `resolved` (resolved from `parsed`) stores: its members, columns and
-//! alias, as written, with every reference qualified (an unqualified name may resolve to another member, or be
+//! The item of SEMANTIC_VIEW(...) that queries what `resolved` (resolved from `parsed`) stores: its members, columns
+//! and alias, as written, with every reference qualified (an unqualified name may resolve to another member, or be
 //! ambiguous)
 static string QueryableItem(const SemanticModel &model, const ParsedSemanticQueryItem &parsed,
                             const SemanticQueryItem &resolved) {
