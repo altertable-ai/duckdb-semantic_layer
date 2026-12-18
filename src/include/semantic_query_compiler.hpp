@@ -105,8 +105,10 @@ public:
 		return analyzer;
 	}
 
-	//! Resolves the items and filter of a SEMANTIC_VIEW(...) clause (wildcards, names, PRIVATE checks)
-	SemanticQuerySpec Resolve(const vector<ParsedSemanticQueryItem> &items, optional_ptr<ParsedExpression> where);
+	//! Resolves the items and filter of a SEMANTIC_VIEW(...) clause (wildcards, names, PRIVATE checks). `sources`, when
+	//! given, receives the index in `items` of each resolved item (a wildcard resolves to several).
+	SemanticQuerySpec Resolve(const vector<ParsedSemanticQueryItem> &items, optional_ptr<ParsedExpression> where,
+	                          optional_ptr<vector<idx_t>> sources = nullptr);
 	//! Compiles a resolved query into a SELECT statement
 	unique_ptr<SelectStatement> Compile(const SemanticQuerySpec &spec,
 	                                    const SemanticCompileOptions &options = SemanticCompileOptions());

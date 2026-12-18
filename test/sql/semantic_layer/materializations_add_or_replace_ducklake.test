@@ -215,7 +215,7 @@ Materialization successfully replaced and rebuilt.
 query III
 SELECT tables = (FROM lake.main.saved), metrics, refresh_mode FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-false	[events.event_count, amount]	AUTO
+false	[events.event_count, 'sum(events.amount) AS amount']	AUTO
 
 query I
 SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS max(events.amount) AS max_amount)');
@@ -297,7 +297,7 @@ COMMIT
 query II con2
 SELECT dimensions, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-[events.distinct_id, events.day]	true
+[events.distinct_id, 'events."day"']	true
 
 query I con2
 SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id, events.day METRICS events.event_count)');
@@ -374,7 +374,7 @@ CREATE OR REPLACE SEMANTIC VIEW v TABLES (events AS lake.main.events PRIMARY KEY
 query III
 SELECT metrics, storage, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
 ----
-[events.event_count, amount]	lake.s2	true
+[events.event_count, 'sum(events.amount) AS amount']	lake.s2	true
 
 query I
 SELECT sql ILIKE '%lake.s2.w__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount)');

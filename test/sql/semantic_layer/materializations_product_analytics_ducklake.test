@@ -1065,7 +1065,7 @@ Materialization unchanged, statement succeeded.
 query IIIII
 SELECT metrics, last_change, last_refresh_detail, incremental, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN product_analytics);
 ----
-[events.event_count, events.first_event_at, events.last_event_at, last_event]	UNCHANGED	initial build	true	true
+[events.event_count, events.first_event_at, events.last_event_at, 'arg_max(events."event", events."timestamp") AS last_event']	UNCHANGED	initial build	true	true
 
 query I
 SELECT sql ILIKE '%product_analytics__identity_events_hourly%' AND sql NOT ILIKE '%pa.main.events AS%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(product_analytics DIMENSIONS identities.uuid METRICS arg_max(events.event, events."timestamp") AS last_event)');

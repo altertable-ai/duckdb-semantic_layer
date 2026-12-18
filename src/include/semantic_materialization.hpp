@@ -153,8 +153,14 @@ public:
 	//! The grain: the materialization's dimensions (resolved) and the query spec it materializes (dims + metrics)
 	SemanticQuerySpec spec;
 	idx_t dimension_count;
+	//! The names of the dimensions and metrics (members by their display name, other items by their output name):
+	//! recorded settings, see SameSettings
 	vector<string> dimension_names;
 	vector<string> metric_names;
+	//! The dimensions and metrics as SEMANTIC_VIEW(...) items querying what is stored (SHOW SEMANTIC MATERIALIZATIONS):
+	//! as written, with every reference qualified with its logical table, and their alias
+	vector<string> dimension_items;
+	vector<string> metric_items;
 	vector<SemanticMaterializedBlock> blocks;
 	//! Whether the definition allows incremental refresh (the sources are checked when refreshing), and why not
 	bool incremental = false;
