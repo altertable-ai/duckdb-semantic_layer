@@ -711,6 +711,12 @@ ALTER SEMANTIC VIEW <view> SET MAX_STALENESS = <seconds> | UNSET MAX_STALENESS
 SHOW SEMANTIC MATERIALIZATIONS [LIKE '<pattern>'] [IN <view>]
 ```
 
+`SHOW SEMANTIC MATERIALIZATIONS` lists the `dimensions` and `metrics` of each materialization as `SEMANTIC_VIEW`
+items: members and columns qualified with their logical table (`events.distinct_id`, a derived metric by its name),
+expressions as written with their references qualified, and the aliases written
+(`date_trunc('hour', events.ts) AS "hour"`, `max(items.price) AS max_price`). Joined with `, `, they query what the
+materialization stores, at its grain: `SELECT * FROM SEMANTIC_VIEW(<view> DIMENSIONS <dimensions> METRICS <metrics>)`.
+
 **What is stored.** One table per aggregation block (the metrics' aggregates over the same table), in the schema
 `__semantic_materializations` of the semantic view's database, or of the database named by `IN` (any writable
 DuckDB database, file or in-memory, or DuckLake catalog; `IN lake.analytics` also picks the schema). Each row is a
@@ -861,14 +867,17 @@ run should use `ADD OR REPLACE MATERIALIZATION` (`IF NOT EXISTS` only checks the
 with the stored one as planned, not as written: whitespace, case and identifier quoting do not matter.
 
 - Not stored: it is added.
-- The same dimensions, aggregates, storage (`IN`), time setting (`TIME_ZONE`, or the session `TimeZone` recorded
-  for zone-dependent values), `REFRESH_MODE`, and aggregate and dimension names: nothing is done. Nothing is built or
-  scanned, and the tables, snapshots and incremental state are kept.
+- The same dimensions, aggregates, storage (`IN`), time setting (the `TIME_ZONE`, or else the session `TimeZone`,
+  recorded for zone-dependent values), `REFRESH_MODE`, and aggregate and dimension names: nothing is done. Nothing is
+  built or scanned, and the tables, snapshots and incremental state are kept.
 - The same stored rows with another `REFRESH_MODE` or other names: the recorded definition is replaced and the tables
   are kept.
 - Other dimensions, aggregates, storage or time setting: the new definition is built and the previous tables are
   dropped. As with other materialization DDL, a failed build leaves the previous materialization serving. When the
   storage database changes, each database commits separately, the new one first.
+
+Values that do not depend on the zone record no time setting: adding, changing or removing their `TIME_ZONE` leaves
+the materialization unchanged.
 
 The statement's status and the `last_change` column of `SHOW SEMANTIC MATERIALIZATIONS` say `ADDED`, `UNCHANGED` or
 `REPLACED`. The connections of an instance share its semantic views: they read the new definition from their next
@@ -900,7 +909,7 @@ reading.
 | `SHOW SEMANTIC VIEWS [LIKE '<pattern>'] [IN SCHEMA <schema> \| IN DATABASE <database>]` | |
 | `SHOW SEMANTIC DIMENSIONS \| FACTS \| METRICS [LIKE '<pattern>'] [IN <name>]` | defined members (including private ones), with their data types |
 | `SHOW SEMANTIC DIMENSIONS [LIKE '<pattern>'] IN <name> FOR METRIC <metric>` | the dimensions a metric can be grouped by |
-| `SHOW SEMANTIC MATERIALIZATIONS [LIKE '<pattern>'] [IN <name>]` | materializations, their tables, last refresh and whether queries can use them ([materializations](#materializations)) |
+| `SHOW SEMANTIC MATERIALIZATIONS [LIKE '<pattern>'] [IN <name>]` | materializations, their dimensions and metrics (as `SEMANTIC_VIEW` items), tables, last refresh and whether queries can use them ([materializations](#materializations)) |
 
 Every statement can be used as a table expression: `SELECT name FROM (SHOW SEMANTIC METRICS IN sales)`.
 

@@ -1,0 +1,142 @@
+# name: test/sql/semantic_layer/materializations_show_items.test
+# description: SHOW SEMANTIC MATERIALIZATIONS lists the dimensions and metrics as SEMANTIC_VIEW items, qualified with their logical table, that query what is stored
+# group: [semantic_layer]
+
+require semantic_layer
+
+statement ok
+CREATE TABLE identities (uuid VARCHAR, distinct_id VARCHAR, plan VARCHAR);
+INSERT INTO identities VALUES ('i1', 'd1', 'pro'), ('i2', 'd2', 'free');
+CREATE TABLE web_sessions (session_id VARCHAR, channel VARCHAR);
+INSERT INTO web_sessions VALUES ('s1', 'web'), ('s2', 'app');
+CREATE TABLE events (id INTEGER, distinct_id VARCHAR, identity_uuid VARCHAR, session_id VARCHAR, ts TIMESTAMP);
+INSERT INTO events VALUES
+  (1, 'd1', 'i1', 's1', '2026-01-01 10:05:00'),
+  (2, 'd1', 'i1', 's1', '2026-01-01 10:20:00'),
+  (3, 'd2', 'i2', 's2', '2026-01-01 11:00:00'),
+  (4, 'd2', 'i2', 's2', '2026-01-01 12:30:00');
+CREATE TABLE items (id INTEGER, event_id INTEGER, price INTEGER);
+INSERT INTO items VALUES (10, 1, 5), (11, 1, 7), (12, 3, 2);
+
+# - the fact distinct_id is defined on events and identities: unqualified, it is ambiguous
+# - events.session_id is a column of events, and web_sessions.session_id a dimension: unqualified, session_id is the
+#   dimension, which differs from the column
+# - the metrics of items (and the derived metric) are grouped by the dimensions of events and identities
+statement ok
+CREATE SEMANTIC VIEW v
+  TABLES (
+    events AS events PRIMARY KEY (id),
+    identities AS identities PRIMARY KEY (uuid),
+    web_sessions AS web_sessions PRIMARY KEY (session_id),
+    items AS items PRIMARY KEY (id))
+  RELATIONSHIPS (
+    events (identity_uuid) REFERENCES identities,
+    events (session_id) REFERENCES web_sessions,
+    items (event_id) REFERENCES events)
+  FACTS (events.distinct_id AS distinct_id, identities.distinct_id AS distinct_id)
+  DIMENSIONS (web_sessions.session_id AS upper(session_id), identities.plan AS plan)
+  METRICS (
+    events.event_count AS count(*),
+    items.revenue AS sum(items.price),
+    revenue_per_event AS items.revenue / events.event_count)
+  MAX_STALENESS = 3600;
+
+statement ok
+ALTER SEMANTIC VIEW v ADD MATERIALIZATION m
+  AS DIMENSIONS events.distinct_id, events.session_id, date_trunc('hour', ts) AS hour, identities.plan AS identity_plan
+     METRICS events.event_count, items.revenue, max(price) AS max_price, revenue_per_event;
+
+query I
+SELECT unnest(dimensions) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+events.distinct_id
+events.session_id
+date_trunc('hour', events.ts) AS "hour"
+identities.plan AS identity_plan
+
+query I
+SELECT unnest(metrics) FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+events.event_count
+items.revenue
+max(items.price) AS max_price
+revenue_per_event
+
+# short names would query other members, or none
+statement error
+SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS distinct_id METRICS events.event_count);
+----
+Ambiguous name "distinct_id"
+
+query I
+SELECT session_id FROM SEMANTIC_VIEW(v DIMENSIONS session_id METRICS events.event_count) ORDER BY ALL;
+----
+S1
+S2
+
+# the items listed query the materialization at its grain
+statement ok
+SET VARIABLE q = (
+  SELECT 'SELECT * FROM SEMANTIC_VIEW(' || database_name || '.' || schema_name || '.' || semantic_view_name
+         || ' DIMENSIONS ' || array_to_string(dimensions, ', ') || ' METRICS ' || array_to_string(metrics, ', ') || ')'
+  FROM (SHOW SEMANTIC MATERIALIZATIONS IN v));
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql(getvariable('q'));
+----
+true
+
+query IIIIIIII
+SELECT * FROM query(getvariable('q')) ORDER BY ALL;
+----
+d1	s1	2026-01-01 10:00:00	pro	2	12	7	6.0
+d2	s2	2026-01-01 11:00:00	free	1	2	2	2.0
+d2	s2	2026-01-01 12:00:00	free	1	NULL	NULL	NULL
+
+# the same rows as from the sources
+statement ok
+SET semantic_view_materializations = false;
+
+query I
+SELECT sql ILIKE '%__semantic_materializations%' FROM semantic_view_sql(getvariable('q'));
+----
+false
+
+query IIIIIIII
+SELECT * FROM query(getvariable('q')) ORDER BY ALL;
+----
+d1	s1	2026-01-01 10:00:00	pro	2	12	7	6.0
+d2	s2	2026-01-01 11:00:00	free	1	2	2	2.0
+d2	s2	2026-01-01 12:00:00	free	1	NULL	NULL	NULL
+
+statement ok
+RESET semantic_view_materializations;
+
+# the items listed are not what the definition compares: re-applying the definition as written leaves it unchanged
+query I
+ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m
+  AS DIMENSIONS events.distinct_id, events.session_id, date_trunc('hour', ts) AS hour, identities.plan AS identity_plan
+     METRICS events.event_count, items.revenue, max(price) AS max_price, revenue_per_event;
+----
+Materialization unchanged, statement succeeded.
+
+# ... and so does re-applying the items listed
+statement ok
+SET VARIABLE add_listed = (
+  SELECT 'ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m AS DIMENSIONS ' || array_to_string(dimensions, ', ')
+         || ' METRICS ' || array_to_string(metrics, ', ')
+  FROM (SHOW SEMANTIC MATERIALIZATIONS IN v));
+
+query I
+FROM query(getvariable('add_listed'));
+----
+Materialization unchanged, statement succeeded.
+
+# a wildcard lists the members it stands for
+statement ok
+ALTER SEMANTIC VIEW v ADD MATERIALIZATION by_identity AS DIMENSIONS identities.* METRICS events.*;
+
+query II
+SELECT dimensions, metrics FROM (SHOW SEMANTIC MATERIALIZATIONS LIKE 'by_identity' IN v);
+----
+[identities.plan]	[events.event_count]

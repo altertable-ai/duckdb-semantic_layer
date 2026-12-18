@@ -727,9 +727,19 @@ ALTER SEMANTIC VIEW ledger ADD MATERIALIZATION enterprise AS
   DIMENSIONS account.country METRICS AGG(revenue) FILTER (WHERE account.segment = 'enterprise') AS enterprise_revenue;
 
 query II
-SELECT metrics, usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN ledger);
+SELECT metrics[1], usable FROM (SHOW SEMANTIC MATERIALIZATIONS IN ledger);
 ----
-[enterprise_revenue]	true
+agg(invoices.revenue) FILTER (WHERE (account.segment = 'enterprise')) AS enterprise_revenue	true
+
+# the metric listed queries the materialization
+statement ok
+SET VARIABLE listed = (SELECT 'SELECT * FROM SEMANTIC_VIEW(ledger DIMENSIONS ' || dimensions[1] || ' METRICS '
+  || metrics[1] || ')' FROM (SHOW SEMANTIC MATERIALIZATIONS IN ledger));
+
+query I
+SELECT sql ILIKE '%ledger__enterprise__0%' FROM semantic_view_sql(getvariable('listed'));
+----
+true
 
 query III
 SELECT
@@ -771,10 +781,10 @@ statement ok
 ALTER SEMANTIC VIEW ledger ADD MATERIALIZATION mf AS
   DIMENSIONS metric_time.month METRICS AGG(revenue) FILTER (WHERE account.segment = 'enterprise') AS er;
 
-query II
-SELECT metrics, usable FROM (SHOW SEMANTIC MATERIALIZATIONS LIKE 'mf' IN ledger);
+query III
+SELECT dimensions[1], metrics[1], usable FROM (SHOW SEMANTIC MATERIALIZATIONS LIKE 'mf' IN ledger);
 ----
-[er]	true
+metric_time."month"	agg(invoices.revenue) FILTER (WHERE (account.segment = 'enterprise')) AS er	true
 
 query III
 SELECT
