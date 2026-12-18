@@ -228,18 +228,17 @@ SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.a
 d1	45
 d2	22
 
-# a TIME_ZONE set: the materialization is built in it
-query I
-ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'UTC' IN lake
-  AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
-----
-Materialization successfully replaced and rebuilt.
-
+# a TIME_ZONE set: the stored values do not depend on the zone, so the materialization records none and is unchanged
 query I
 ALTER SEMANTIC VIEW v ADD OR REPLACE MATERIALIZATION m TIME_ZONE = 'UTC' IN lake
   AS DIMENSIONS events.distinct_id METRICS events.event_count, sum(events.amount) AS amount;
 ----
 Materialization unchanged, statement succeeded.
+
+query I
+SELECT time_zone FROM (SHOW SEMANTIC MATERIALIZATIONS IN v);
+----
+NULL
 
 query I
 SELECT sql ILIKE '%v__m__%' FROM semantic_view_sql('SELECT * FROM SEMANTIC_VIEW(v DIMENSIONS events.distinct_id METRICS sum(events.amount) AS amount)');
